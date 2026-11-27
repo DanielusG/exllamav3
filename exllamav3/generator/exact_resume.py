@@ -109,9 +109,11 @@ class ExactResume:
         self.stats["t_keep"] += time.perf_counter() - t0
         st = ExactState(prev_hash = prev_hash, p = p, tokens = tokens, page = page, page_phash = None,
                         page_index = page.page_index, stashed = stashed)
-        # The same end again (a turn made twice) replaces the state it left before
+        # The same end again (a turn made twice) replaces the state it left before, and so does the end of a
+        # job that resumed from a state: the conversation has moved on past it (a state per conversation)
+        superseded = getattr(job, "exact_from", None)
         for k, old in list(self.states.items()):
-            if old.prev_hash == prev_hash and old.p == p and torch.equal(old.tokens, tokens):
+            if old is superseded or (old.prev_hash == prev_hash and old.p == p and torch.equal(old.tokens, tokens)):
                 self._drop(k)
         self.states[self._next] = st
         self._next += 1
@@ -223,6 +225,8 @@ class ExactResume:
         page.can_revert = False
         seq.kv_position = st.position
         job.cached_tokens += n
+        # (the state this job's own end replaces, ExactResume.keep)
+        job.exact_from = st
         self.stats["resumed"] += 1
         self.stats["tokens"] += n
 

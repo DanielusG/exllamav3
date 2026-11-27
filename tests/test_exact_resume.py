@@ -295,6 +295,22 @@ def test_the_same_end_twice_keeps_one_state(generators):
     assert len(er.states) == 1 and er.stats["kept"] == 2 and er.stats["dropped"] == 1
 
 
+def test_a_conversation_keeps_one_state(generators):
+    """The end of a turn that resumed from a state replaces that state: a conversation of several turns
+    holds one, its last"""
+    g = generators()
+    ids = list(FIRST)
+    end_turn(g, turn(g, ids))
+    for k in range(4):
+        ids = ids + [11 + k] * (37 + k)
+        job = turn(g, ids)
+        assert job.sequences[0].exact_resumed is not None
+        end_turn(g, job)
+    er = g.exact_resume
+    assert len(er.states) == 1 and er.stats["kept"] == 5 and er.stats["dropped"] == 4
+    assert next(iter(er.states.values())).position == len(ids) - 1
+
+
 def test_close_releases_the_states(generators):
     g = generators()
     end_turn(g, turn(g, FIRST))

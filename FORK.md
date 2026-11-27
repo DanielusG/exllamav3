@@ -1095,7 +1095,9 @@ a short agent turn on 2026-11-27 (10 echo turns of 32-33 new tokens read 44-237 
   partial page's `CachePage`, the hash of the page before it and the page's tokens, before
   `Job.deallocate_pages`; once the pages are released (`released`) the page's random hash is noted, the
   identity it keeps until the page table takes it for something else. At most `max_states` states
-  (`Generator.max_batch_size`), least recently used first; the same end again replaces its state. A job
+  (`Generator.max_batch_size`), least recently used first; the same end again replaces its state, and so
+  does the end of a job that resumed from one (`Job.exact_from`): a conversation holds one state, its
+  last turn's. A job
   of several sequences or with embeddings, a state not at the job's position, an end on a page boundary
   (the page checkpoints cover it), a page before it that is not complete and hashed, or a banned-string
   hold leave none (`not_kept` says why).
@@ -1145,7 +1147,8 @@ with fp16 states, about 115 MiB with fp32), not measured on the cards yet. In RA
 state kept, at most `max_batch_size` of them, outside `recurrent_cache_size`. In VRAM: nothing more (the
 partial page stays an unreferenced page, as without the switch, until the page table takes it); when a
 job resumes, the copy of up to 255 tokens' K/V on each card that has a cache layer, and the restore of
-the state that a regular resume makes anyway. Nothing on disk.
+the state that a regular resume makes anyway. Nothing on disk. Measured on the cards (scenario 15 below,
+Flash-Next, fp32 states): 26-39 ms per job that ends.
 
 Tests: `tests/test_exact_resume.py` (no GPU, no extension: the real Job, PageTable, RecurrentCache and
 generator prompt rounds, in line, on the prefill thread and in the pipeline, over the stand-in recurrent
@@ -1158,7 +1161,19 @@ the switch: a job that ends inside a window leaves its state at its last token, 
 tokens, with the same tokens and draft counts as without). The exact check's scenario 15 (on request)
 compares on the cards the next turn resumed at the end against resumed as upstream, within the noise of
 the same turn from its first token, and the first turn with the switch on against off, expected
-identical. Not run on the cards yet.
+identical.
+
+**On the cards** (2026-11-27 09:34-09:38, production stopped, the branch from a files-only copy, the
+production model 2.18bpw with fp32 recurrent states, the MTP head drafting 3, the QSA raw-key ring, chunks
+of 8192; a document of 10340 tokens and a forced answer of 337 that ends 180 tokens into a page). The
+first turn with the switch on against off: identical over 337 positions, drafts included (222/120 both).
+The next turn resumed at the end (10676 tokens resumed, 10 read) against resumed as upstream (10240
+resumed, 446 read, no tail checkpoint in the check): within the noise, max |Δ log p| 0.157 (mean 0.046)
+against a meter of 0.234 (the same turn from its first token against resumed as upstream, and with chunks
+of 2048), no top-1 changed, drafts 22/6 against 21/9. Identical: the exact resume repeated, on the prefill
+thread, with two chunks in flight. The copy of the state when a job ends: 26-39 ms. The first exact resume
+of the process took 4.7 s to its first token, the next ones 0.17-0.19 s (a one-time compilation, the check
+running with a Triton cache of its own; not seen again).
 
 ### Expert placement that follows the decode (`EXL3_MOE_HIST_PREFILL_WEIGHT`)
 
