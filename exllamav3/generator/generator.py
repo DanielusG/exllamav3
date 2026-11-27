@@ -17,7 +17,7 @@ from .pagetable import PageTable, is_content_hash
 from .cpu_cache import CPUPageCache
 from .disk_cache import DiskPageCache
 from .draft_confidence import DraftConfidenceCalibrator
-from .draft_window import DraftWindowPolicy, parse_windows, parse_schedule
+from .draft_window import DraftWindowPolicy, parse_windows, parse_schedule, parse_row_cost, ROW_COST
 from .job import Job
 from .filter import Filter
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -88,6 +88,7 @@ class Generator:
     mtp_batched_update = False
     draft_window = "fixed"
     draft_window_set = None
+    draft_row_cost = ROW_COST
     draft_window_schedule = None
     draft_window_policy = None
     draft_window_stats = None
@@ -137,6 +138,7 @@ class Generator:
         mtp_batched_update: bool = False,
         draft_window: str = "fixed",
         draft_window_set: list[int] | str | None = None,
+        draft_row_cost: float | None = None,
         mm_content_hash: bool = False,
         recurrent_checkpoint_in_pass: bool = False,
         **kwargs
@@ -284,6 +286,15 @@ class Generator:
             two fixed windows). Takes the place of dynamic_draft_tokens for the MTP head. Can be switched at any time (attribute of the same
             name). EXL3_DRAFT_WINDOW=cost in the environment turns it on for callers that do not pass
             the argument. See _dw_begin() and generator/draft_window.py.
+            "linear" makes the same choice against a fixed cost per row in place of the measured
+            times, T(n, W) = 1 + draft_row_cost x (n x (1 + W) - 1), and allows no window past the
+            decode paths' fast kernels (n x (1 + W) <= 8 rows): nothing is explored, nothing measured
+            is relied on (EXL3_DRAFT_WINDOW=linear).
+
+        :param draft_row_cost:
+            With draft_window = "linear": the cost of a verified row past the first, relative to a
+            step of one row (default 0.35, measured on two RTX 5060 Ti with Flash-Next on
+            2026-11-27; EXL3_DRAFT_ROW_COST). Can be changed at any time (attribute of the same name).
 
         :param draft_window_set:
             The windows draft_window = "cost" may choose from, a list or "0,1,3" (EXL3_DRAFT_WINDOW_SET);
@@ -729,9 +740,14 @@ class Generator:
         # are its counters, the curve among them
         if draft_window == "fixed":
             draft_window = os.environ.get("EXL3_DRAFT_WINDOW", "").strip().lower() or "fixed"
-        if draft_window not in ("fixed", "cost"):
-            raise ValueError(f'draft_window must be "fixed" or "cost", not {draft_window!r}')
+        if draft_window not in ("fixed", "cost", "linear"):
+            raise ValueError(f'draft_window must be "fixed", "cost" or "linear", not {draft_window!r}')
         self.draft_window = draft_window
+        # draft_window = "linear": the fixed cost of a verified row past the first, relative to a
+        # one-row step (draft_window.py)
+        if draft_row_cost is None:
+            draft_row_cost = os.environ.get("EXL3_DRAFT_ROW_COST", "").strip() or ROW_COST
+        self.draft_row_cost = parse_row_cost(draft_row_cost)
         if draft_window_set is None:
             draft_window_set = os.environ.get("EXL3_DRAFT_WINDOW_SET")
         self.draft_window_set = parse_windows(draft_window_set)
@@ -739,16 +755,16 @@ class Generator:
         self.draft_window_schedule = parse_schedule(os.environ.get("EXL3_DRAFT_WINDOW_SCHEDULE"))
         if self.draft_window_schedule is not None:
             print(f" !! EXL3_DRAFT_WINDOW_SCHEDULE={os.environ.get('EXL3_DRAFT_WINDOW_SCHEDULE')}: a test hook, the "
-                  "MTP draft window follows that schedule" + (" (draft_window = \"cost\" only: no effect with "
-                  "the window fixed)" if self.draft_window != "cost" else ""), flush = True)
+                  "MTP draft window follows that schedule" + (" (draft_window = \"cost\" or \"linear\" only: no "
+                  "effect with the window fixed)" if self.draft_window == "fixed" else ""), flush = True)
         self.draft_window_policy = None
         self.draft_window_stats = None
         self._dw_round = None
         self._dw_dirty = False
-        if self.draft_window == "cost":
+        if self.draft_window != "fixed":
             if not self.mtp_draft:
-                print(' !! draft_window = "cost" chooses the MTP head\'s window: no MTP head, the window stays fixed',
-                      flush = True)
+                print(f' !! draft_window = "{self.draft_window}" chooses the MTP head\'s window: no MTP head, the '
+                      'window stays fixed', flush = True)
             else:
                 if self.draft_window_set and max(self.draft_window_set) > self.num_draft_tokens:
                     print(f" !! Draft windows above num_draft_tokens ({self.num_draft_tokens}) are never taken: "
@@ -1097,7 +1113,7 @@ class Generator:
 
         # With the cost-chosen draft window: a decode step with a prompt being ingested in the same
         # iteration is not timed (_dw_end)
-        if self.draft_window == "cost":
+        if self.draft_window != "fixed":
             self._dw_dirty = any(not job.is_prefill_done() for job in self.active_jobs)
 
         # Perform one round of prefill
@@ -1577,7 +1593,7 @@ class Generator:
         conf_cols = []
         reach = None
 
-        # With draft_window = "cost" the window is chosen as the head drafts (_dw_begin): the head's
+        # With draft_window = "cost" or "linear" the window is chosen as the head drafts (_dw_begin): the head's
         # confidences come back with each position's drafts, the policy says when to stop and which
         # window to verify. It takes the place of the confidence-target draft
         dw = self._dw_begin(batch_size)
@@ -1664,18 +1680,24 @@ class Generator:
 
 
     # ---------------------------------------------------------------------------------------
-    #   The MTP draft window chosen from a measured cost curve (draft_window = "cost")
+    #   The MTP draft window chosen from a measured cost curve (draft_window = "cost") or from a
+    #   fixed cost per row (draft_window = "linear")
     # ---------------------------------------------------------------------------------------
 
     def _dw_policy(self) -> DraftWindowPolicy | None:
-        """The cost policy of the draft window when it is on (draft_window = "cost", the MTP head
+        """The cost policy of the draft window when it is on (draft_window = "cost" or "linear", the MTP head
         drafting), else None. Made at the first use."""
-        if self.draft_window != "cost" or not self.mtp_draft:
+        if self.draft_window not in ("cost", "linear") or not self.mtp_draft:
             return None
+        # draft_window = "linear" chooses against a fixed cost per row (draft_row_cost), "cost"
+        # against the measured curve: both attributes can change between steps
+        row_cost = self.draft_row_cost if self.draft_window == "linear" else None
         policy = self.draft_window_policy
         if policy is None:
-            policy = self.draft_window_policy = DraftWindowPolicy(self.draft_window_set)
+            policy = self.draft_window_policy = DraftWindowPolicy(self.draft_window_set, row_cost = row_cost)
             self.draft_window_stats = policy.stats
+        elif policy.row_cost != row_cost:
+            policy.set_row_cost(row_cost)
         return policy
 
 
@@ -3662,7 +3684,7 @@ class Generator:
                 j += 1
 
         # The cost-chosen draft window: this step's time, the calibrator's labels, the counters
-        if dw is not None or self.draft_window == "cost":
+        if dw is not None or self.draft_window != "fixed":
             dw = self._dw_end(dw, jobs, logit_mapping, accepted_lengths, rewound_jobs, windows, draft_tokens)
 
         # Update the draft-confidence calibration with this round's verification outcomes (any

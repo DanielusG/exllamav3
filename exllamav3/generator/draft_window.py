@@ -29,6 +29,18 @@ twice as many each time it is still not taken, up to MAX_BACKOFF times REFRESH: 
 cliff of the cost curve (more rows than the decode paths' fast kernels serve) is tried at most
 once in REFRESH x MAX_BACKOFF steps once it is known.
 
+With a fixed cost per row (Generator(draft_window = "linear"), draft_row_cost r) the same choice
+is made against a model in place of the measured curve: T(n, W) = 1 + r x (n x (1 + W) - 1), the
+step's time relative to a step of one row, each row the verification pass takes past the first
+costing r of it; and the windows that would take more than ROWS_MAX rows (the decode paths' fast
+kernels: fused MoE decode, hyperconnections, the attention graph's batch) are not allowed, since
+no measure shows that cliff. Nothing is explored and nothing can go stale: only the confidence
+calibrator learns. Steps are still timed (the curve in the stats holds the windows it took, for
+reading; the choice never uses it). The default r is what the cards gave on 2026-11-27 with
+Flash-Next, one request at 8-18k context, the windows forced in turn: 25.6, 32.7, 42.8, 52.1 ms for
+W = 0..3, about 9 ms (0.35 of a one-row step) a row. Against it a drafted position pays from an
+estimated probability of being reached of about 0.28 for the first and about 0.5 for the next ones.
+
 A test hook, not for production: a window schedule (EXL3_DRAFT_WINDOW_SCHEDULE="3" or "0,1,2,3",
 Generator.draft_window_schedule) makes every step take the next window of the schedule, cycled per
 decode step (a staggered decode's draft step of each group is a step) and clipped to what the step
@@ -54,6 +66,18 @@ REFRESH_GAP = 32
 # Explorations of a window during the warm-up that may give no usable sample (the jobs changed in
 # the meantime) before it is left to the refreshes
 MAX_ATTEMPTS = 24
+# draft_window = "linear": rows the decode paths' fast kernels serve (jobs x (1 + W)), and the
+# default cost of a row past the first relative to a one-row step (see the module's docstring)
+ROWS_MAX = 8
+ROW_COST = 0.35
+
+
+def parse_row_cost(value) -> float:
+    """A row's cost for draft_window = "linear": a number above 0 (a string is parsed)"""
+    r = float(value)
+    if not (r > 0.0) or r == float("inf"):
+        raise ValueError(f"draft_row_cost must be a number above 0, not {value!r}")
+    return r
 
 
 def parse_windows(spec) -> list | None:
@@ -237,8 +261,11 @@ class DraftWindowPolicy:
     "curve" in it holds each timed window's sample count and median).
     """
 
-    def __init__(self, windows: list | None = None):
+    def __init__(self, windows: list | None = None, row_cost: float | None = None):
         self.windows = windows
+        # None: the measured curve (draft_window = "cost"); a number: the fixed cost of a row
+        # (draft_window = "linear")
+        self.row_cost = None
         # The target is not used here (estimate() and rate() only); the bins and their decay are
         # the dynamic draft's
         self.calibrator = DraftConfidenceCalibrator(0.5)
@@ -258,7 +285,20 @@ class DraftWindowPolicy:
             "chosen": {}, "drafted": 0, "verified": 0, "accepted": 0,
             "expected": 0.0, "realised": 0, "scored": 0, "labels": 0,
             "curve": {}, "calibrator": {"bins": 0, "tested": 0.0, "acceptance": None},
+            "policy": "cost", "row_cost": None, "row_capped": 0,
         }
+        self.set_row_cost(row_cost)
+
+    def set_row_cost(self, row_cost: float | None):
+        """The policy's model: None for the measured curve, a row's cost for the fixed one. The
+        curve's times are kept either way (they are measures of the steps, whoever chose)"""
+        self.row_cost = None if row_cost is None else parse_row_cost(row_cost)
+        self.stats["policy"] = "cost" if self.row_cost is None else "linear"
+        self.stats["row_cost"] = self.row_cost
+
+    def linear_time(self, n: int, w: int) -> float:
+        """T(n, W) of draft_window = "linear", relative to a step of one row"""
+        return 1.0 + self.row_cost * (n * (1 + w) - 1)
 
     def windows_for(self, w_max: int) -> list:
         """The windows allowed with num_draft_tokens = w_max (never above it)"""
@@ -294,16 +334,26 @@ class DraftWindowPolicy:
         if cap is not None and cap < allowed[-1]:
             allowed = [w for w in allowed if w <= cap] or allowed[:1]
             capped = True
+        linear = self.row_cost is not None
+        if linear:
+            # No measure shows the fast kernels' row limit: the windows past it are not allowed
+            fit = [w for w in allowed if n * (1 + w) <= ROWS_MAX] or allowed[:1]
+            if len(fit) < len(allowed):
+                self.stats["row_capped"] += 1
+                allowed = fit
         target = None
         if schedule is not None or self._schedule_spec is not None:
             target = self._scheduled(schedule, allowed)
         scheduled = target is not None
-        if not scheduled and timed and not capped and len(allowed) > 1:
+        if not linear and not scheduled and timed and not capped and len(allowed) > 1:
             target = self._explore(mode, n, allowed)
         times = {}
         for w in allowed:
-            e = self.curve.get((mode, n, w))
-            times[w] = e.ms if e is not None else None
+            if linear:
+                times[w] = self.linear_time(n, w)
+            else:
+                e = self.curve.get((mode, n, w))
+                times[w] = e.ms if e is not None else None
         return DraftWindowRound(self, mode, n, allowed, target, capped, times, scheduled)
 
     def restart_schedule(self):
