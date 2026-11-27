@@ -1261,6 +1261,17 @@ the RAM tier, as for any resume (`missed` `kv` otherwise). The number of states 
 (`recurrent_exact_resume_states`), and `dropped` is split by why: with seven clients and six states a
 conversation's state was the least recently used one whenever six others ended before its next turn.
 
+**On the cards, with the bank** (2026-11-27 13:55-14:00, production stopped, branch `exact-resume-bank`
+from a files-only copy, the same model, flags and document as above): the next turn resumed at the end
+after the partial page the first turn left had been overwritten with another page's K/V and cleared
+(`take_partial_pages`): identical to the resume with the page left, 10 tokens read. Identical as well: the
+first turn with the switch on and off (337 positions, drafts 220/128 both), the exact resume repeated, on
+the prefill thread, with two chunks in flight. Against the regular resume within the noise: max |Δ log p|
+0.182 (mean 0.018) against a meter of 0.189, no top-1 changed. (A first run at 13:45 lost the new case to
+the child's run environment, which did not carry the new step, fixed in 022bae5a; there the regular-resume
+row was 0.585 against a meter of 0.582, 2 top-1 changed, within the noise by the check's rule.) In
+production since 14:01 with ten states.
+
 ### Expert placement that follows the decode (`EXL3_MOE_HIST_PREFILL_WEIGHT`)
 
 Off by default: at the default weight, 1, nothing of it runs and the placement is upstream's,
