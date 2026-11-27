@@ -2049,8 +2049,8 @@ class Job:
         # cannibalize the surviving pages further along the chain)
         protected_hashes = set(self.all_unique_hashes)
 
-        # Fork (Generator.recurrent_exact_resume): the state an ended job left at its end, its partial page
-        # kept out of this allocation's misses (generator/exact_resume.py)
+        # Fork (Generator.recurrent_exact_resume): the state an ended job left at its end (generator/exact_resume.py;
+        # its partial page is a copy in a page the page table does not hold)
         gen = self.generator
         er = gen.exact_resume if getattr(gen, "recurrent_exact_resume", False) and \
             gen.recurrent_cache is not None else None
@@ -2061,15 +2061,13 @@ class Job:
                 page_hashes = seq.page_hashes if seq.max_cached_pages is None else \
                     seq.page_hashes[:seq.max_cached_pages]
                 exact = er.find(self, seq, page_hashes)
-                if exact is not None:
-                    protected_hashes.add(exact.page_phash)
             # (the argument only when there is a state: what stands in for a sequence elsewhere need not take it)
             exact_kw = {"exact": exact} if exact is not None else {}
             allocated_pages, cached_pages, non_sequential_pages, stashed_recurrent_state = \
                 seq.allocate_pages(self.pagetable, self.generator.recurrent_cache, protected_hashes, **exact_kw)
             resumed = getattr(seq, "exact_resumed", None)
             if exact is not None and resumed is None:
-                er.miss("kv" if cached_pages < exact.p else "cached" if cached_pages > exact.p else "page_taken")
+                er.miss("kv" if cached_pages < exact.p else "cached" if cached_pages > exact.p else "dropped")
 
             # Free the previous state before acquiring a new one. A bare assignment drops
             # the handle without returning the slot index to the cache free list, so every

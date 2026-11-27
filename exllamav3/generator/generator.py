@@ -144,6 +144,7 @@ class Generator:
         mm_content_hash: bool = False,
         recurrent_checkpoint_in_pass: bool = False,
         recurrent_exact_resume: bool = False,
+        recurrent_exact_resume_states: int | None = None,
         **kwargs
     ):
         """
@@ -423,10 +424,12 @@ class Generator:
             Resume a conversation's next turn at the exact end of the previous one instead of at its last page
             boundary (generator/exact_resume.py): a job that ends with its last page partial leaves a copy of its
             recurrent state there (system RAM, the size of a checkpoint, never on disk) and the partial page it
-            wrote, and a later job whose prompt holds the same pages and the page's tokens copies the page's K/V
-            (Cache.copy_page), restores the state and reads only what follows, instead of the 1 to 255 tokens
-            of the partial page again. At most max_batch_size such states, least recently used first; anything
-            that no longer holds (the page taken or moved by the page table, a prompt that differs) is the
+            wrote, copied to a page the page table gave up for it when the generator was made (one per state,
+            so the pool has as many pages fewer), and a later job whose prompt holds the same pages and the
+            page's tokens copies the page's K/V back (Cache.copy_page), restores the state and reads only what
+            follows, instead of the 1 to 255 tokens of the partial page again. At most
+            recurrent_exact_resume_states such states, least recently used first; anything that no longer
+            holds (the pages before it gone from the cache and its tiers, a prompt that differs) is the
             regular resume. A job that ends inside a speculative window has its state and pages taken back to
             its last accepted token, as for rejected drafts, so that it ends at its own position. Not with
             tensor parallelism or a draft model with recurrent state of its own; a job with several sequences
@@ -434,6 +437,11 @@ class Generator:
             counts the states kept and the time spent copying them, the jobs resumed and the tokens they did
             not read again, and why a state was not kept or not used. EXL3_RECURRENT_EXACT_RESUME=1 in the
             environment turns it on for callers that do not pass the argument. Default False
+
+        :param recurrent_exact_resume_states:
+            With recurrent_exact_resume: how many end states are kept (each a copy of the recurrent state in
+            system RAM, the size of a checkpoint, and one page of the cache taken out of the page table's
+            pool). None (default) reads EXL3_RECURRENT_EXACT_RESUME_STATES, else max_batch_size
 
         :param kwargs:
         """
@@ -750,12 +758,15 @@ class Generator:
         if recurrent_exact_resume:
             why = self._exact_resume_unavailable()
             if why is None:
-                from .exact_resume import ExactResume
-                self.exact_resume = ExactResume(self.max_batch_size)
+                if recurrent_exact_resume_states is None:
+                    env = os.environ.get("EXL3_RECURRENT_EXACT_RESUME_STATES", "").strip()
+                    recurrent_exact_resume_states = int(env) if env else self.max_batch_size
+                self.exact_resume = self._exact_resume_setup(recurrent_exact_resume_states)
                 self.exact_resume_stats = self.exact_resume.stats
                 self.recurrent_exact_resume = True
                 print(f" -- Recurrent exact resume: on (a conversation's next turn resumes at the exact end of "
-                      f"the previous one, up to {self.exact_resume.max_states} states kept)", flush = True)
+                      f"the previous one, up to {self.exact_resume.max_states} states kept, as many cache pages "
+                      f"taken out of the page table for their partial pages)", flush = True)
             else:
                 self.recurrent_exact_resume_reason = why
                 print(f" !! Recurrent exact resume not available: {why}", flush = True)
@@ -1424,6 +1435,19 @@ class Generator:
             return f"recurrent modules that do not copy their state: {', '.join(missing)}"
         return None
 
+
+    def _exact_resume_setup(self, states: int):
+        """The exact resume's states and their bank: as many pages as states taken out of the page table
+        (PageTable.reserve_pages), before any job"""
+        from .exact_resume import ExactResume
+        states = int(states)
+        if states < 1:
+            raise ValueError(f"recurrent_exact_resume_states: {states}, must be at least 1")
+        if self.draft_cache is not None:
+            assert self.draft_cache.max_num_tokens == self.cache.max_num_tokens
+        bank = self.pagetable.reserve_pages(states)
+        self.max_total_tokens = PAGE_SIZE * self.pagetable.max_pages
+        return ExactResume(states, bank)
 
     def _exact_resume_unavailable(self) -> str | None:
         """Why the exact resume (generator/exact_resume.py) cannot be on for this generator, None when it can"""
@@ -3859,10 +3883,9 @@ class Generator:
                 job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
             # Fork (recurrent_exact_resume): a job that ended leaves its state at its end for the next turn,
             # its pages and state still its own (generator/exact_resume.py)
-            kept = self._exact_keep(job) if self.recurrent_exact_resume and job in completed_jobs else None
+            if self.recurrent_exact_resume and job in completed_jobs:
+                self._exact_keep(job)
             job.deallocate_pages()
-            if kept is not None:
-                self.exact_resume.released(kept)
             self.active_jobs.remove(job)
 
         # Requeue jobs. Puts replacement jobs at the front so long generations continue promptly after they yield

@@ -343,8 +343,8 @@ class Sequence:
         exact (fork, Generator.recurrent_exact_resume): an ExactState (generator/exact_resume.py) the sequence
         may resume from, at its partial page exact.p. The page before it then counts as resumable, its state
         standing in for a checkpoint there, and when the page table resumes exactly the pages before the
-        partial one and the ended job's partial page is still where it left it, the state is returned as the
-        stash to restore and exact_resumed set; the caller moves the sequence to the state's position
+        partial one and the state is still kept, the state is returned as the stash to restore and
+        exact_resumed set; the caller moves the sequence to the state's position
         (ExactResume.resume). Otherwise the resume is the regular one.
         """
         self.exact_resumed = None
@@ -499,6 +499,31 @@ class PageTable:
             self.unreferenced_pages[h] = cp
         self.access_serial = self.max_pages
         self.last_defrag_serial = self.access_serial
+
+
+    def reserve_pages(self, n: int) -> list[int]:
+        """
+        Fork (Generator.recurrent_exact_resume): take the n highest physical pages out of the page table, for
+        a holder of their own (the exact resume's bank, generator/exact_resume.py), and return their indices.
+        Only before any job: the pages must be unreferenced and empty. From here the page table, its
+        eviction, its defragmentation (which permutes indices below max_pages only) and its tiers see
+        max_pages - n pages; the cache tensors keep all of them, and reset_page_table() leaves these alone.
+        """
+        n = int(n)
+        if n <= 0:
+            return []
+        assert not self.referenced_pages, "pages reserved while a job holds pages"
+        assert n < self.max_pages, f"{n} pages reserved of {self.max_pages}"
+        taken = self.all_pages[-n:]
+        first = self.max_pages - n
+        for page in taken:
+            assert page.ref_count == 0 and page.kv_position == 0 and page.page_index >= first, \
+                "a reserved page is in use"
+            del self.unreferenced_pages[page.phash]
+        del self.all_pages[-n:]
+        self.max_pages = first
+        self.reserved_pages = getattr(self, "reserved_pages", []) + [p.page_index for p in taken]
+        return [p.page_index for p in taken]
 
 
     def dump_page_list(self, short: bool = True):

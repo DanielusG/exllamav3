@@ -474,6 +474,8 @@ class Runner:
         x.apply_switches(spec.get("switches") or {})
         if spec.get("forget", True):
             rec["forgot"] = x.forget()
+        if spec.get("take_partial_pages"):
+            rec["taken_pages"] = x.take_partial_pages()
         stats0 = x.stats()
         rec["placement_before"] = x.placement()
         x.reset_memory()
@@ -1212,6 +1214,27 @@ class Child:
         finally:
             rc.pagetable = real
         return n
+
+    def take_partial_pages(self) -> int:
+        """What the page table does to the partial page an ended job left once it needs the page: another
+        page's K/V written over it (both caches, the QSA raw-key ring with it) and the page cleared, for
+        every unreferenced page that holds part of a page. The exact resume's bank keeps its own copy"""
+        from exllamav3.constants import PAGE_SIZE
+        torch, gen = self.torch, self.gen
+        pt = gen.pagetable
+        caches = [gen.cache] + ([gen.draft_cache] if getattr(gen, "draft_cache", None) is not None else [])
+        pages = [pg for pg in list(pt.unreferenced_pages.values()) if 0 < pg.kv_position < PAGE_SIZE]
+        full = next((pg for pg in pt.all_pages if pg.kv_position == PAGE_SIZE), None)
+        if full is None:
+            raise RunError("nessuna pagina completa da scrivere sopra le pagine parziali")
+        with torch.inference_mode():
+            for pg in pages:
+                for c in caches:
+                    c.copy_page(c, full.page_index, pg.page_index, PAGE_SIZE)
+                pg.clear()
+        for d in self.devices:
+            torch.cuda.synchronize(d)
+        return len(pages)
 
     def stats(self) -> dict:
         gen = self.gen

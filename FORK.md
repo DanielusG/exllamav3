@@ -1134,6 +1134,9 @@ captured checkpoint at the previous prompt's last page.
 
 ### The next turn resumed at the exact end of the previous one (`Generator(recurrent_exact_resume = True)`, `EXL3_RECURRENT_EXACT_RESUME=1`)
 
+(Branch `exact-resume`; from branch `exact-resume-bank` the partial page is a copy in a page the page table
+gave up, the bank, and the number of states an argument: below, "Under a full pool".)
+
 Off by default; with it off the generator behaves as upstream. For models with recurrent states and no
 recurrent draft model (Qwen3.8-Flash-Next with its MTP head). In the server: `--recurrent-exact-resume`
 (rule 37 of its `AGENTS.md`), asked for only of a library whose `Generator` takes the argument; the worker
@@ -1153,11 +1156,12 @@ a short agent turn on 2026-11-27 (10 echo turns of 32-33 new tokens read 44-237 
 
 - *When a job ends* normally (EOS, a stop condition, max_new_tokens; not a requeue or a cancel), with its
   last page partial, `ExactResume.keep` copies its recurrent state (`PairedState.stash()`, the stash of a
-  regular checkpoint, into the host pool's buffers, in system RAM, never on disk) and keeps it with the
-  partial page's `CachePage`, the hash of the page before it and the page's tokens, before
-  `Job.deallocate_pages`; once the pages are released (`released`) the page's random hash is noted, the
-  identity it keeps until the page table takes it for something else. At most `max_states` states
-  (`Generator.max_batch_size`), least recently used first; the same end again replaces its state, and so
+  regular checkpoint, into the host pool's buffers, in system RAM, never on disk), copies the partial
+  page's K/V into a page of the bank (`Cache.copy_page`, both caches, the QSA raw-key ring with them) and
+  keeps them with the hash of the page before it and the page's tokens, before `Job.deallocate_pages`. At
+  most `max_states` states (`recurrent_exact_resume_states`, `EXL3_RECURRENT_EXACT_RESUME_STATES`, else
+  `Generator.max_batch_size`), least recently used first (`evicted`); the same end again replaces its
+  state, and so
   does the end of a job that resumed from one (`Job.exact_from`): a conversation holds one state, its
   last turn's. A job
   of several sequences or with embeddings, a state not at the job's position, an end on a page boundary
@@ -1171,15 +1175,12 @@ a short agent turn on 2026-11-27 (10 echo turns of 32-33 new tokens read 44-237 
 - *When a job is allocated* (`Job.allocate_pages`), `ExactResume.find` looks for a state whose page before
   the partial one is this prompt's page there (its hash in `page_hashes`, within `max_cached_pages`),
   whose tokens start that page of the prompt, with at least one token of the prompt after them (the MTP
-  head's carry needs a real token in prefill, and the last one is the decode's), and whose page is still
-  where the job left it: unreferenced under the same hash, at the same physical index (a defragmentation
-  moves the K/V with the page but not a QSA layer's raw-key ring), with the same tokens. The page is
-  kept out of the allocation's own misses (`protected_hashes`). `Sequence.allocate_pages` counts the page
+  head's carry needs a real token in prefill, and the last one is the decode's). `Sequence.allocate_pages` counts the page
   before the partial one as resumable (the state stands in for its checkpoint, so the page table may
   resume up to it and restore pages from the CPU tier up to it); when the page table resumes exactly the
-  pages before the partial one and the page is still there, the state is the stash to restore
-  (`Sequence.exact_resumed`). The job then restores it at its own position, copies the partial page's K/V
-  into its page (`Cache.copy_page`, the target's cache and the draft model's: the MTP head's has the same
+  pages before the partial one, the state is the stash to restore (`Sequence.exact_resumed`). The job
+  then restores it at its own position, copies the partial page's K/V from the bank into its page
+  (`Cache.copy_page`, the target's cache and the draft model's: the MTP head's has the same
   page layout), gives the page its tokens and `prev_hash`, and moves the sequence there; prefill reads
   only what follows (the first chunk starts inside the page, the next ones on page boundaries). A page
   cached further, a page missing before it, a prompt that differs: the regular resume (`missed`). The
@@ -1191,39 +1192,47 @@ a short agent turn on 2026-11-27 (10 echo turns of 32-33 new tokens read 44-237 
   pass work from a start inside a page as from one on a boundary.
 - *The QSA raw-key ring* (`Cache(qsa_raw_tail = True)`, production's): `copy_page` copies a page's whole
   ring, which holds the partial block's raw keys when the source wrote them among its last 32 positions.
-  The source is the page the ended job wrote last: its last positions are its last tokens and at most a
-  speculative window past them (fewer than the ring holds, `check_raw_tail`), and a page that moved is
-  not used.
+  The source is the page the ended job wrote last, copied into the bank when the job ends, before any
+  defragmentation (which moves the K/V with a page but not its ring): its last positions are its last
+  tokens and at most a speculative window past them (fewer than the ring holds, `check_raw_tail`); the
+  bank's pages are never moved.
 
 `gen.recurrent_exact_resume` is read when a job ends and when one is allocated, so it can be switched
 off while jobs run (the store, `gen.exact_resume`, is made only when the switch is on at construction).
 Not available (`recurrent_exact_resume_reason`, one line at creation): no recurrent state or no recurrent
 cache, tensor parallelism (the states live in the rank processes), a draft model with recurrent state of
 its own. `exact_resume_stats` (the store's `stats`): `kept`, `t_keep` (seconds spent copying the states
-to RAM), `resumed`, `tokens` (tokens the resumed jobs did not read again), `dropped`, `errors` (a copy that
-failed leaves no state and never reaches the job's release), `not_kept` and `missed` by reason.
+to RAM and the pages to the bank), `resumed`, `tokens` (tokens the resumed jobs did not read again),
+`dropped`, of which `evicted` (least recently used) and `replaced` (the same end, or the conversation's
+next end), `bank_pages`, `errors` (a copy that failed leaves no state and never reaches the job's
+release), `not_kept` and `missed` by reason.
 
 **Cost.** When a job ends: the copy of its recurrent state to system RAM, inside the `iterate()` that
 finishes it, so before its last result is delivered: the size of a checkpoint (57 MiB on Flash-Next
-with fp16 states, about 115 MiB with fp32), not measured on the cards yet. In RAM: one checkpoint per
-state kept, at most `max_batch_size` of them, outside `recurrent_cache_size`. In VRAM: nothing more (the
-partial page stays an unreferenced page, as without the switch, until the page table takes it); when a
-job resumes, the copy of up to 255 tokens' K/V on each card that has a cache layer, and the restore of
-the state that a regular resume makes anyway. Nothing on disk. Measured on the cards (scenario 15 below,
+with fp16 states, about 115 MiB with fp32), and the copy of up to 255 tokens' K/V into the bank on each
+card that has a cache layer. In RAM: one checkpoint per state kept, at most `max_states` of them, outside
+`recurrent_cache_size`. In VRAM: one page of the cache per state, taken out of the page table's pool when
+the generator is made (`PageTable.reserve_pages`, the highest physical pages: `max_pages`, the jobs'
+bound `max_total_tokens` and `/status` see the pool that is left); when a job resumes, the copy back of
+the K/V, and the restore of the state that a regular resume makes anyway. Nothing on disk. Measured on the cards (scenario 15 below,
 Flash-Next, fp32 states): 26-39 ms per job that ends.
 
 Tests: `tests/test_exact_resume.py` (no GPU, no extension: the real Job, PageTable, RecurrentCache and
 generator prompt rounds, in line, on the prefill thread and in the pipeline, over the stand-in recurrent
 model of `test_recurrent_capture.py`: the next turn reads only what follows the end, its state is the
 whole prompt's read from the start, the partial page's K/V is in its page in both caches, the checkpoints
-after it are the regular resume's; a prompt that differs, a page taken or moved, a page taken by another
-conversation, a small cache, an end on a page boundary, nothing after the end, the bound, the same end
-twice, close, a failed copy; and the generator's real decode step over the staggered tests' toy, with
+after it are the regular resume's; the bank out of the page table; the job's own page taken (its K/V
+overwritten) or moved meanwhile, the partial page taken by another conversation, a small pool whose own
+misses take it: all resumed at the end from the bank; the pages before the end taken by another
+conversation (the regular resume); a prompt that differs, an end on a page boundary, nothing after the
+end, the bound, the same end twice, close, a failed copy of the state or of the page; and the generator's real decode step over the staggered tests' toy, with
 the switch: a job that ends inside a window leaves its state at its last token, the fold of exactly its
 tokens, with the same tokens and draft counts as without). The exact check's scenario 15 (on request)
 compares on the cards the next turn resumed at the end against resumed as upstream, within the noise of
 the same turn from its first token, and the first turn with the switch on against off, expected
-identical.
+identical; from branch `exact-resume-bank`, also the next turn resumed at the end after the page the first
+turn left was taken (another page's K/V written over it, `take_partial_pages`), expected identical to the
+resume with the page left.
 
 **On the cards** (2026-11-27 09:34-09:38, production stopped, the branch from a files-only copy, the
 production model 2.18bpw with fp32 recurrent states, the MTP head drafting 3, the QSA raw-key ring, chunks
@@ -1236,6 +1245,21 @@ of 2048), no top-1 changed, drafts 22/6 against 21/9. Identical: the exact resum
 thread, with two chunks in flight. The copy of the state when a job ends: 26-39 ms. The first exact resume
 of the process took 4.7 s to its first token, the next ones 0.17-0.19 s (a one-time compilation, the check
 running with a Triton cache of its own; not seen again).
+
+**Under a full pool** (branch `exact-resume-bank`). In production with seven clients in parallel
+(2026-11-27, 12:33-12:57, a pool of 320000 tokens with 256 free) the next turn found its state 19 times
+and resumed from it 6: in the other 13 the page table had taken the partial page (`missed` `page_taken`).
+The page table takes free pages first, then prunes each cached sequence from its tail, the oldest first,
+and the tail of an idle conversation is exactly the partial page its last turn left, unreferenced: the
+first page of that conversation to go, and the only one of them that the RAM tier cannot give back. So
+the page is now a copy in a page of its own: one page per state is taken out of the page table when the
+generator is made (`PageTable.reserve_pages`), the partial page is copied there when the job ends (both
+caches, a few dozen small copies, counted in `t_keep`), and the next turn copies it back. The page table taking the
+job's own page, a defragmentation moving it, the server's branch pruner clearing it: none of them matters
+any more (`gone()` is only a state let go). The pages before it still have to be resumable from VRAM or
+the RAM tier, as for any resume (`missed` `kv` otherwise). The number of states became an argument
+(`recurrent_exact_resume_states`), and `dropped` is split by why: with seven clients and six states a
+conversation's state was the least recently used one whenever six others ended before its next turn.
 
 ### Expert placement that follows the decode (`EXL3_MOE_HIST_PREFILL_WEIGHT`)
 

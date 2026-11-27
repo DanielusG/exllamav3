@@ -427,10 +427,12 @@ def jobspec(name: str, prompt: str, max_new: int | None = None, forced: dict | N
 
 def run_step(rid: str, scenario: int, jobs: list, *, forget: bool = True, switches: dict | None = None,
              until: dict | None = None, cancel: list | None = None, after_cancel: dict | None = None,
-             warmup: bool = False, disk_at_first_token: bool = False, keep_ckpt: dict | list | None = None) -> dict:
+             warmup: bool = False, disk_at_first_token: bool = False, keep_ckpt: dict | list | None = None,
+             take_partial_pages: bool = False) -> dict:
     """keep_ckpt: {"tag", "job"}, the child keeps a host copy of the checkpoint at the last page boundary
     of that job's prompt after the run, for a later ckpt_cmp step; {"tag", "job", "position"} the one at that
-    position; a list of them, each"""
+    position; a list of them, each. take_partial_pages: before the run the child writes another page's K/V
+    over every unreferenced partial page and clears it, as the page table does when it takes one"""
     st = {
         "op": "run", "id": rid, "scenario": scenario, "jobs": jobs, "forget": forget,
         "switches": switches or {}, "until": until, "cancel": cancel or [], "after_cancel": after_cancel,
@@ -438,6 +440,8 @@ def run_step(rid: str, scenario: int, jobs: list, *, forget: bool = True, switch
     }
     if keep_ckpt:
         st["keep_ckpt"] = [dict(k) for k in keep_ckpt] if isinstance(keep_ckpt, list) else dict(keep_ckpt)
+    if take_partial_pages:
+        st["take_partial_pages"] = True
     return st
 
 
@@ -1394,6 +1398,11 @@ def s15_plan(args, procs: list, comps: list):
         sw = dict(on, **extra)
         p.add(run_step(f"s15.t2.on{k}.prep", 15, [fx()], switches = sw))
         p.add(run_step(f"s15.t2.on{k}", 15, [jobspec("y", turn_key, forced = B)], switches = sw, forget = False))
+    # The partial page the first turn left taken by the page table before the next turn (another page's K/V
+    # over it, as under a full pool): the exact resume reads its copy in the bank
+    p.add(run_step("s15.t2.onbank.prep", 15, [fx()], switches = on))
+    p.add(run_step("s15.t2.onbank", 15, [jobspec("y", turn_key, forced = B)], switches = on, forget = False,
+                   take_partial_pages = True))
     p.prompts = prompt_specs(p.steps, {turn_key: turn_spec})
     procs.append(p)
 
@@ -1414,6 +1423,10 @@ def s15_plan(args, procs: list, comps: list):
             requires = {"exact": True}),
         cmp(15, "s15.t2.rep", "la stessa ripresa esatta, ripetuta",
             ref(PA, "s15.t2.on2", "y"), ref(PA, "s15.t2.on1", "y"), floor = None, requires = {"exact": True}),
+        cmp(15, "s15.t2.bank", "la ripresa esatta con la pagina parziale del primo turno presa dal page table "
+            "prima del turno dopo (la copia nel banco), contro con la pagina lasciata",
+            ref(PA, "s15.t2.onbank", "y"), ref(PA, "s15.t2.on1", "y"), floor = None,
+            requires = {"exact": True, "taken": True}),
         cmp(15, "s15.t2.thread", "la ripresa esatta col prefill sul secondo thread, contro in linea",
             ref(PA, "s15.t2.onthread", "y"), ref(PA, "s15.t2.on1", "y"), floor = on_floor,
             requires = {"exact": True, "thread": "on"}),
@@ -1423,6 +1436,7 @@ def s15_plan(args, procs: list, comps: list):
         {"kind": "resume", "scenario": 15, "id": "s15.resume",
          "runs": [("ripreso alla fine esatta del primo turno", ref(PA, "s15.t2.on1", "y")),
                   ("ripreso alla fine esatta, coi pezzi in volo", ref(PA, "s15.t2.onpipe", "y")),
+                  ("ripreso alla fine esatta, la pagina parziale presa prima", ref(PA, "s15.t2.onbank", "y")),
                   ("ripreso come upstream", ref(PA, "s15.t2.off", "y")),
                   ("da capo", ref(PA, "s15.t2.full.free", "y"))]},
         {"kind": "library", "scenario": 15, "id": "s15.library", "procs": {PA: "fork"}},
@@ -2258,6 +2272,8 @@ def requirement_problems(req: dict, rec: dict, job: str, res: Results) -> list:
         out.append("nessun token ripreso dalla cache")
     if req.get("exact") and not j.get("exact_resumed"):
         out.append(f"non ripreso alla fine esatta del turno prima (ripresi {j.get('cached_tokens')} token)")
+    if req.get("taken") and not rec.get("taken_pages"):
+        out.append("nessuna pagina parziale presa prima del giro (la prova non toglie nulla)")
     if req.get("resumed_from_tail") and not j.get("resumed_from_tail"):
         out.append(f"non ripreso da un checkpoint di coda (ripresi {j.get('cached_tokens')} token)")
     same = req.get("same_resume")
