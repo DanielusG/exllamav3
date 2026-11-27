@@ -1272,6 +1272,61 @@ the child's run environment, which did not carry the new step, fixed in 022bae5a
 row was 0.585 against a meter of 0.582, 2 top-1 changed, within the noise by the check's rule.) In
 production since 14:01 with ten states.
 
+### Backfilling behind a job passed over max_skips times (`Generator(admission_backfill = True)`, `EXL3_ADMISSION_BACKFILL=1`)
+
+Off by default; with it off the generator starts jobs as upstream, job for job (it only counts, below).
+In the server: `--admission-backfill` (rule 38 of its `AGENTS.md`), asked for only of a library whose
+`Generator` takes the argument; the worker reads back `Generator.admission_backfill` and
+`admission_stats`, the tracker `Job.backfilled` for its `START` line.
+
+**What upstream does.** `iterate_start_jobs` goes through the queue in order. A job that does not fit
+(more sequences than the batch has left, or more new pages than the page table has unreferenced) is
+skipped, and a job behind it that fits starts; each time that happens the skipped job's `skips` goes up.
+Once a skipped job has been passed `max_skips` times (`Job(max_skips = 4)`, nobody passes it otherwise),
+the loop returns at the next job that fits: nothing behind the waiting job starts until it has started
+itself. That keeps a long prompt from being passed for ever by short ones, but it also holds jobs that
+cannot delay it. In production on 2026-11-27 (17:02-17:04, a pool of 1240 pages): a job generating held
+577 pages (its round restarted at 17:02:09.033), a 178k-token prompt needing 737 came 21 ms later and
+waited, four short turns of another conversation passed it, and a 48k-token prompt needing 225 pages came
+at 17:03:10 with 663 unreferenced: held 99 s, until the generating job yielded its round at 17:04:47 and
+the two started together. The big prompt could not have started before that yield anyway, and with the
+small one running it would still have found 1240 - 225 = 1015 pages.
+
+**What the switch does.** The jobs passed `max_skips` times keep their room instead of stopping the
+loop. A job behind them that fits starts only if every page it will hold, the pages of the jobs already
+started this way and still running and the pages of every job passed `max_skips` times fit in the page
+table together (`Generator._backfill_fits`), and their sequences in `max_batch_size`; a job that does not
+is skipped like a job that does not fit (its own `skips` goes up when a later one starts), and the ones
+behind it are tried. "Every page" is `Job.total_pages_required()`, what `prepare_for_queue` already checks
+against the page table: the prompt's pages, shared or not, and the round's (`max_rq_tokens` with the
+draft headroom). Counting shared pages too makes the condition hold whatever the jobs share and whichever
+of them lets go of its pages first. A job started this way is `Job.backfilled` until it ends or is
+requeued (`prepare_for_queue` clears it with `skips`: a requeued job has let go of its pages).
+
+What that guarantees: once the jobs that were running before the waiting jobs started let go of their
+pages, the waiting jobs fit beside the backfilled ones still running, so the wait of a job passed
+`max_skips` times is bounded as upstream's is, by the rounds of the jobs that were running ahead of it.
+With upstream's requeue at the head of the queue a job that yields its round takes its pages back before
+the waiting one: that is upstream's, unchanged here (the server moves such a job to the tail: its rule 17).
+What it does not guarantee: a waiting job that upstream would have started *before* every job ahead of it
+let go (when only some of them had to) can wait for one more of them, if a backfilled job still holds its
+pages then. In the case above it could not, since the big prompt needed the generating job's pages, and a
+backfilled job is one that fitted in the room left beside the running ones: in production, short turns.
+
+`admission_stats` counts, with the switch off as well, the jobs that fitted but came behind a job passed
+`max_skips` times (`held`, once per stay in the queue, `Job.admission_held`), and with it on, the jobs
+started behind one (`backfilled`). Read at every admission: it can be switched at run time.
+
+Costs: a sum of page counts over the waiting, the backfilled and the candidate job, per job that fits
+behind a waiting one, per iteration that admits. Nothing is copied or written.
+
+Tests: `tests/test_admission_backfill.py` (no GPU, no extension: the real page table, the real `Job`
+queued, counted and allocated, and the generator's real `iterate_start_jobs` over `test_page_revert`'s
+stand-ins; the queue of 2026-11-27 17:02-17:04 with its page counts, switch off and on; a job that would
+take the waiting one's room, the backfilled ones counted until they end, several waiting jobs, the batch's
+sequences, a requeue, the switch and its environment variable). Marked `nogpu`; run with `--noconftest`
+without the compiled extension. Not yet run in production.
+
 ### Expert placement that follows the decode (`EXL3_MOE_HIST_PREFILL_WEIGHT`)
 
 Off by default: at the default weight, 1, nothing of it runs and the placement is upstream's,
