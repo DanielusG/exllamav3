@@ -1371,7 +1371,10 @@ def s15_plan(args, procs: list, comps: list):
     B = ref(PA, "s15.t2.full.free", "y")
     turn_spec = {"kind": "turn", "base": p15, "answer": A, "suffix": TURN_SUFFIX}
     fx = lambda: jobspec("x", p15, forced = A)
-    p = Proc(PA, "fork", [15], env = {"EXL3_DISK_CACHE_UNCACHE": "1"})
+    # As production: the MTP head drafting --s15-window tokens (the first turn's answer then ends inside a
+    # window most of the time) and the QSA raw-key ring, whose copy of a partial page the resume relies on
+    p = Proc(PA, "fork", [15], env = {"EXL3_DISK_CACHE_UNCACHE": "1", "EXL3_QSA_RAW_TAIL": "1"},
+             server_args = ["--draft-num-tokens", str(args.s15_window)])
     p.add(gen_step("g0", 15, switches = on))
     p.add(run_step("s15.warm.1", 15, [jobspec("a", q(0), W)], warmup = True))
     p.add(run_step("s15.free", 15, [jobspec("x", p15, args.s15_answer)]))
@@ -4195,6 +4198,8 @@ def parse_cli(argv: list | None = None):
                     help = "token della risposta imposta nello scenario 15 (default 337: il primo turno finisce 180 "
                            "token dentro una pagina)")
     ap.add_argument("--s15-next", type = int, default = 32, help = "token del turno dopo nello scenario 15")
+    ap.add_argument("--s15-window", type = int, default = 3,
+                    help = "bozze MTP dello scenario 15 (--draft-num-tokens, W fisso: la risposta finisce dentro una finestra)")
     ap.add_argument("--s14-answer", type = int, default = 64, help = "token della risposta imposta nello scenario 14")
     ap.add_argument("--s6-rounds", type = int, default = 4)
     ap.add_argument("--s6-tokens", type = int, default = 160)
