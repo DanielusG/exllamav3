@@ -1509,6 +1509,10 @@ class Job:
         self.generator = generator
         self.pagetable = generator.pagetable
         self.skips = 0
+        # Fork (Generator.admission_backfill): started behind a job passed max_skips times, and held behind one
+        # (counted once per stay in the queue); a requeued job is queued again, with its pages let go
+        self.backfilled = False
+        self.admission_held = False
 
         # No explicit limit: whatever the cache can still hold beyond the prompt, less the default
         # requeue budget's headroom below so that budget still fits the cache exactly
@@ -1611,6 +1615,19 @@ class Job:
             omitted_pages = 0 if s.max_cached_pages is None else len(s.page_hashes) - s.max_cached_pages
             new_pages += s.new_unique_pages + omitted_pages
         return new_pages
+
+
+    def total_pages_required(self):
+        """
+        Fork (Generator.admission_backfill): every page the job holds once started, those it shares with
+        other jobs included (what prepare_for_queue checks against the page table): the most of the pool it
+        can keep from a job waiting for room. Fixed when the job is queued.
+        """
+        pages = len(self.all_unique_hashes)
+        for s in self.sequences:
+            omitted_pages = 0 if s.max_cached_pages is None else len(s.page_hashes) - s.max_cached_pages
+            pages += s.new_unique_pages + omitted_pages
+        return pages
 
 
     def prefill(self, results: list):

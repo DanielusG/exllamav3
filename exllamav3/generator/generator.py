@@ -94,6 +94,9 @@ class Generator:
     draft_window_schedule = None
     draft_window_policy = None
     draft_window_stats = None
+    # Fork (admission_backfill): for generators made without __init__ (the no-GPU tests)
+    admission_backfill = False
+    admission_stats = None
     _dw_round = None
     _dw_dirty = False
     _stagger_backlog = ()
@@ -145,6 +148,7 @@ class Generator:
         recurrent_checkpoint_in_pass: bool = False,
         recurrent_exact_resume: bool = False,
         recurrent_exact_resume_states: int | None = None,
+        admission_backfill: bool = False,
         **kwargs
     ):
         """
@@ -443,6 +447,19 @@ class Generator:
             system RAM, the size of a checkpoint, and one page of the cache taken out of the page table's
             pool). None (default) reads EXL3_RECURRENT_EXACT_RESUME_STATES, else max_batch_size
 
+        :param admission_backfill:
+            Start a queued job that fits behind a job that has been passed max_skips times, when it leaves that job
+            room to start once the jobs started before it let go of their pages (backfilling). Without it, as
+            upstream, a job passed max_skips times stops every job behind it for the iteration, even one that fits
+            beside the jobs running when the waiting one could not start before they let go of their pages anyway.
+            With it the waiting jobs keep their room: a job behind them starts only if every page it will hold
+            (shared or not), those of the jobs already started this way and still running and those of every job
+            passed max_skips times fit in the page table together, and their sequences in max_batch_size; a job
+            that does not is passed over, and the ones behind it are tried. Read at every admission.
+            admission_stats counts the jobs that fit but came behind a job passed max_skips times ("held", with
+            the switch off as well) and the jobs started behind one ("backfilled"). EXL3_ADMISSION_BACKFILL=1 in
+            the environment turns it on for callers that do not pass the argument. Default False
+
         :param kwargs:
         """
 
@@ -461,6 +478,12 @@ class Generator:
         self.mm_content_hash = bool(mm_content_hash) or os.environ.get("EXL3_MM_CONTENT_HASH", "0") not in ("", "0")
         if self.mm_content_hash:
             set_content_digests(True)
+
+        # Fork: backfilling behind a job passed max_skips times (FORK.md), read by iterate_start_jobs
+        self.admission_backfill = (
+            bool(admission_backfill) or os.environ.get("EXL3_ADMISSION_BACKFILL", "0") not in ("", "0")
+        )
+        self.admission_stats = {"held": 0, "backfilled": 0}
 
         # A cache has exactly one owning generator. Record the takeover and refuse to iterate a superseded generator
         cache.owner_serial = getattr(cache, "owner_serial", 0) + 1
@@ -4235,6 +4258,10 @@ class Generator:
         utilization, but each skipped job accumulates a skip count; once any skipped job reaches max_skips, startup
         stops for this iteration to preserve approximate queue fairness. Started jobs allocate their cache pages
         immediately and emit a "started" event.
+
+        Fork (admission_backfill): instead of stopping there, a job that fits starts if it leaves the jobs passed
+        max_skips times room to start once the jobs started before them let go of their pages
+        (_backfill_fits); one that does not is passed over like a job that does not fit.
         """
 
         # Get current max batch
@@ -4256,9 +4283,17 @@ class Generator:
                     continue
 
                 # Make sure the job we're about to add doesn't skip a job that's been skipped too many times
-                for j in skipped_jobs:
-                    if j.skips >= j.max_skips:
+                # Fork (admission_backfill): unless it leaves that job its room
+                waiting = [j for j in skipped_jobs if j.skips >= j.max_skips]
+                if waiting:
+                    if not getattr(job, "admission_held", False):
+                        job.admission_held = True
+                        self._admission_count("held")
+                    if not self.admission_backfill:
                         return
+                    if not self._backfill_fits(job, waiting):
+                        skipped_jobs.append(job)
+                        continue
                 for j in skipped_jobs:
                     j.skips += 1
 
@@ -4266,6 +4301,9 @@ class Generator:
                 self.pending_jobs.remove(job)
                 self.active_jobs.append(job)
                 job.activate()
+                if waiting:
+                    job.backfilled = True
+                    self._admission_count("backfilled")
 
                 # Allocate pages for job
                 try:
@@ -4284,6 +4322,29 @@ class Generator:
                 if job.identifier is not None:
                     r.update({ "identifier": job.identifier })
                 results.append(r)
+
+
+    def _backfill_fits(self, job, waiting: list) -> bool:
+        """
+        Fork (admission_backfill): whether job, which fits now, can start behind the jobs passed max_skips times
+        (waiting) and leave them room to start once the jobs started before them let go of their pages: every
+        page they will hold, with those of job and of the jobs already started this way and still running, within
+        the page table, and their sequences within max_batch_size. Every page counts, shared or not, so that
+        whatever the jobs share and whichever of them lets go first, the waiting jobs fit beside the backfilled
+        ones still running.
+        """
+        backfilled = [j for j in self.active_jobs if getattr(j, "backfilled", False) is True]
+        together = waiting + backfilled + [job]
+        pages = sum(j.total_pages_required() for j in together)
+        rows = sum(len(j.sequences) for j in together)
+        return pages <= self.pagetable.max_pages and rows <= self.max_batch_size
+
+
+    def _admission_count(self, key: str):
+        stats = self.admission_stats
+        if stats is None:
+            stats = self.admission_stats = {"held": 0, "backfilled": 0}
+        stats[key] += 1
 
 
     def generate(
