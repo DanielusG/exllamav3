@@ -1714,7 +1714,9 @@ class Job:
             if prefill_end <= prefill_start:
                 continue
 
-            assert prefill_start % PAGE_SIZE == 0 or mm_exact_chunks
+            # (a sequence resumed at the end an earlier job left, Generator.recurrent_exact_resume, starts there)
+            assert prefill_start % PAGE_SIZE == 0 or mm_exact_chunks or \
+                (getattr(seq, "exact_resumed", None) is not None and prefill_start == seq.exact_resumed.position)
             prefill_ids = seq.sequence_ids.torch_slice(prefill_start, prefill_end)
 
             # Special case for partial last page, check if there's a page anywhere in the cache that
@@ -2047,9 +2049,27 @@ class Job:
         # cannibalize the surviving pages further along the chain)
         protected_hashes = set(self.all_unique_hashes)
 
+        # Fork (Generator.recurrent_exact_resume): the state an ended job left at its end, its partial page
+        # kept out of this allocation's misses (generator/exact_resume.py)
+        gen = self.generator
+        er = gen.exact_resume if getattr(gen, "recurrent_exact_resume", False) and \
+            gen.recurrent_cache is not None else None
+
         for seq in self.sequences:
+            exact = None
+            if er is not None:
+                page_hashes = seq.page_hashes if seq.max_cached_pages is None else \
+                    seq.page_hashes[:seq.max_cached_pages]
+                exact = er.find(self, seq, page_hashes)
+                if exact is not None:
+                    protected_hashes.add(exact.page_phash)
+            # (the argument only when there is a state: what stands in for a sequence elsewhere need not take it)
+            exact_kw = {"exact": exact} if exact is not None else {}
             allocated_pages, cached_pages, non_sequential_pages, stashed_recurrent_state = \
-                seq.allocate_pages(self.pagetable, self.generator.recurrent_cache, protected_hashes)
+                seq.allocate_pages(self.pagetable, self.generator.recurrent_cache, protected_hashes, **exact_kw)
+            resumed = getattr(seq, "exact_resumed", None)
+            if exact is not None and resumed is None:
+                er.miss("kv" if cached_pages < exact.p else "cached" if cached_pages > exact.p else "page_taken")
 
             # Free the previous state before acquiring a new one. A bare assignment drops
             # the handle without returning the slot index to the cache free list, so every
@@ -2062,15 +2082,20 @@ class Job:
                 if stashed_recurrent_state is None:
                     self.recurrent_state = self.generator.new_recurrent_state()
                 else:
+                    exact = resumed
                     self.recurrent_state = self.generator.recurrent_state_from_stashed(
                         stashed_recurrent_state,
-                        position = cached_pages * PAGE_SIZE,
+                        position = cached_pages * PAGE_SIZE if exact is None else exact.position,
                     )
+                    if exact is not None:
+                        er.resume(self, seq, exact)
                     self.last_recurrent_checkpoint_pos = self.recurrent_state.position
                 # A checkpoint an earlier job left behind its answer (RecurrentCache.put(tail = True); the flag
-                # is in the stash read back from disk too)
-                self.resumed_from_tail = isinstance(stashed_recurrent_state, dict) and \
-                    bool(stashed_recurrent_state.get("tail"))
+                # is in the stash read back from disk too), or the state it left at its end: in both cases the
+                # client sent the answer back as it was
+                self.resumed_from_tail = (isinstance(stashed_recurrent_state, dict) and
+                                          bool(stashed_recurrent_state.get("tail"))) or \
+                    resumed is not None
 
             # Metrics
             self.cached_pages += cached_pages

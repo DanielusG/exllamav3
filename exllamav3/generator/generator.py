@@ -84,6 +84,8 @@ class Generator:
     stagger_decode = False
     prefill_thread = False
     recurrent_checkpoint_in_pass = False
+    recurrent_exact_resume = False
+    exact_resume = None
     mtp_batched_verify = False
     mtp_batched_update = False
     draft_window = "fixed"
@@ -141,6 +143,7 @@ class Generator:
         draft_row_cost: float | None = None,
         mm_content_hash: bool = False,
         recurrent_checkpoint_in_pass: bool = False,
+        recurrent_exact_resume: bool = False,
         **kwargs
     ):
         """
@@ -415,6 +418,22 @@ class Generator:
             checkpoints taken this way ("captured", of which "at_end" at a chunk's end) and the captures a
             layer was missing from, which take none ("incomplete"). EXL3_RECURRENT_CHECKPOINT_IN_PASS=1 in
             the environment turns it on for callers that do not pass the argument. Default False
+
+        :param recurrent_exact_resume:
+            Resume a conversation's next turn at the exact end of the previous one instead of at its last page
+            boundary (generator/exact_resume.py): a job that ends with its last page partial leaves a copy of its
+            recurrent state there (system RAM, the size of a checkpoint, never on disk) and the partial page it
+            wrote, and a later job whose prompt holds the same pages and the page's tokens copies the page's K/V
+            (Cache.copy_page), restores the state and reads only what follows, instead of the 1 to 255 tokens
+            of the partial page again. At most max_batch_size such states, least recently used first; anything
+            that no longer holds (the page taken or moved by the page table, a prompt that differs) is the
+            regular resume. A job that ends inside a speculative window has its state and pages taken back to
+            its last accepted token, as for rejected drafts, so that it ends at its own position. Not with
+            tensor parallelism or a draft model with recurrent state of its own; a job with several sequences
+            or embeddings leaves none. recurrent_exact_resume_reason says why it is off, exact_resume_stats
+            counts the states kept and the time spent copying them, the jobs resumed and the tokens they did
+            not read again, and why a state was not kept or not used. EXL3_RECURRENT_EXACT_RESUME=1 in the
+            environment turns it on for callers that do not pass the argument. Default False
 
         :param kwargs:
         """
@@ -718,6 +737,28 @@ class Generator:
             else:
                 self.recurrent_checkpoint_in_pass_reason = why
                 print(f" !! Recurrent checkpoint in pass not available: {why}", flush = True)
+
+        # A conversation's next turn resumed at the exact end of the previous one (generator/exact_resume.py).
+        # Read when a job ends and when one is allocated, so it can be switched off while jobs run
+        if not recurrent_exact_resume:
+            recurrent_exact_resume = \
+                os.environ.get("EXL3_RECURRENT_EXACT_RESUME", "0").strip() not in ("", "0")
+        self.recurrent_exact_resume = False
+        self.recurrent_exact_resume_reason = None
+        self.exact_resume = None
+        self.exact_resume_stats = None
+        if recurrent_exact_resume:
+            why = self._exact_resume_unavailable()
+            if why is None:
+                from .exact_resume import ExactResume
+                self.exact_resume = ExactResume(self.max_batch_size)
+                self.exact_resume_stats = self.exact_resume.stats
+                self.recurrent_exact_resume = True
+                print(f" -- Recurrent exact resume: on (a conversation's next turn resumes at the exact end of "
+                      f"the previous one, up to {self.exact_resume.max_states} states kept)", flush = True)
+            else:
+                self.recurrent_exact_resume_reason = why
+                print(f" !! Recurrent exact resume not available: {why}", flush = True)
 
         # Drafting mode
         if draft_model is not None and draft_model.caps.get("attach_target"):
@@ -1204,6 +1245,8 @@ class Generator:
             self.disk_page_cache = None
             if self.recurrent_cache is not None:
                 self.recurrent_cache.disk_tier = None
+        if self.exact_resume is not None:
+            self.exact_resume.close()
         if self.recurrent_cache is not None:
             self.recurrent_cache.close()
         if self.cpu_page_cache is not None:
@@ -1379,6 +1422,17 @@ class Generator:
                           if not getattr(m, "captures_recurrent_state", False)})
         if missing:
             return f"recurrent modules that do not copy their state: {', '.join(missing)}"
+        return None
+
+
+    def _exact_resume_unavailable(self) -> str | None:
+        """Why the exact resume (generator/exact_resume.py) cannot be on for this generator, None when it can"""
+        if self.recurrent_cache is None or not self.target_recurrent:
+            return "the model keeps no recurrent state, or the recurrent cache is off"
+        if getattr(self.model, "loaded_tp", False):
+            return "tensor parallelism (the recurrent states live in the rank processes)"
+        if self.draft_recurrent:
+            return "the draft model keeps recurrent state of its own"
         return None
 
 
@@ -3602,7 +3656,13 @@ class Generator:
                     if eos:
                         num_unresolved = batch_logits.shape[1] - 1 - i if draft_tokens is not None else 0
                         if num_unresolved:
-                            job.rejected_draft_tokens += num_unresolved
+                            # Fork (recurrent_exact_resume): the state and the pages go back to the accepted
+                            # prefix, as for rejected drafts, so that the job ends at its own position, the one
+                            # whose state it leaves for the next turn (generator/exact_resume.py). Counted the same
+                            if self.recurrent_exact_resume and batch_states is not None:
+                                rejected = reject_remainder(job, j, i, batch_states)
+                            else:
+                                job.rejected_draft_tokens += num_unresolved
                             for r_ in reversed(results):
                                 if r_.get("eos") and r_["job"] is job:
                                     if "rejected_draft_tokens" in r_:
@@ -3797,7 +3857,12 @@ class Generator:
         for job in completed_jobs + requeuing_jobs:
             if job in requeuing_jobs and self.recurrent_cache is not None:
                 job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)
+            # Fork (recurrent_exact_resume): a job that ended leaves its state at its end for the next turn,
+            # its pages and state still its own (generator/exact_resume.py)
+            kept = self._exact_keep(job) if self.recurrent_exact_resume and job in completed_jobs else None
             job.deallocate_pages()
+            if kept is not None:
+                self.exact_resume.released(kept)
             self.active_jobs.remove(job)
 
         # Requeue jobs. Puts replacement jobs at the front so long generations continue promptly after they yield
@@ -3809,6 +3874,22 @@ class Generator:
         # Defrag. Physical page indices can only be compacted when no active block tables are using them.
         if num_jobs and not self.num_remaining_jobs():
             self.on_queue_drained()
+
+
+    def _exact_keep(self, job):
+        """ExactResume.keep for a job that ended, None when it leaves no state; a failure (the copy of the
+        state to system RAM) is counted and leaves none, it never reaches the job's release"""
+        er = self.exact_resume
+        if er is None or self.recurrent_cache is None:
+            return None
+        try:
+            return er.keep(job)
+        except Exception as e:
+            er.stats["errors"] = er.stats.get("errors", 0) + 1
+            if er.stats["errors"] == 1:
+                print(f" !! Recurrent exact resume: keeping a job's end state failed ({type(e).__name__}: {e}); "
+                      f"none kept for it (further failures counted, exact_resume_stats)", flush = True)
+            return None
 
 
     def _mtp_update(self, jobs, logit_mapping, batch_ids, block_index, cache_seqlens, target_hidden,
