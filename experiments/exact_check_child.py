@@ -474,6 +474,8 @@ class Runner:
         x.apply_switches(spec.get("switches") or {})
         if spec.get("forget", True):
             rec["forgot"] = x.forget()
+        if spec.get("take_partial_pages"):
+            rec["taken_pages"] = x.take_partial_pages()
         stats0 = x.stats()
         rec["placement_before"] = x.placement()
         x.reset_memory()
@@ -1213,6 +1215,27 @@ class Child:
             rc.pagetable = real
         return n
 
+    def take_partial_pages(self) -> int:
+        """What the page table does to the partial page an ended job left once it needs the page: another
+        page's K/V written over it (both caches, the QSA raw-key ring with it) and the page cleared, for
+        every unreferenced page that holds part of a page. The exact resume's bank keeps its own copy"""
+        from exllamav3.constants import PAGE_SIZE
+        torch, gen = self.torch, self.gen
+        pt = gen.pagetable
+        caches = [gen.cache] + ([gen.draft_cache] if getattr(gen, "draft_cache", None) is not None else [])
+        pages = [pg for pg in list(pt.unreferenced_pages.values()) if 0 < pg.kv_position < PAGE_SIZE]
+        full = next((pg for pg in pt.all_pages if pg.kv_position == PAGE_SIZE), None)
+        if full is None:
+            raise RunError("nessuna pagina completa da scrivere sopra le pagine parziali")
+        with torch.inference_mode():
+            for pg in pages:
+                for c in caches:
+                    c.copy_page(c, full.page_index, pg.page_index, PAGE_SIZE)
+                pg.clear()
+        for d in self.devices:
+            torch.cuda.synchronize(d)
+        return len(pages)
+
     def stats(self) -> dict:
         gen = self.gen
         out = {}
@@ -1330,6 +1353,7 @@ class Child:
             prompt_ids = self.prompts.ids, prompt_ids_text = self.prompts.encode,
             forced_tokens = self.forced_tokens, digester = lambda: Digester(self.torch, self.vocab, self.spec.get("top_k", 4)),
             apply_switches = self.apply_switches, forget = self.forget, stats = self.stats, state = self.state,
+            take_partial_pages = self.take_partial_pages,
             placement = self.placement if self.spec.get("sweeps", "frozen") == "frozen" else (lambda: None),
             reset_memory = self.reset_memory, sample_memory = self.sample_memory, memory = self.memory,
             disk_metrics = self.disk_metrics, run_timeout = 3 * 3600.0,

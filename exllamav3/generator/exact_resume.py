@@ -17,9 +17,12 @@ ended job left (Cache.copy_page, the target's cache and the draft model's), the 
 that position, and prefill reads only what follows. Anything that does not hold (a page gone or
 moved, another page cached there, a prompt that differs) is the regular resume.
 
-Kept per state: one stash (the size of a checkpoint) and the ended job's partial page, which stays
-an unreferenced page of the page table as before and goes when the page table takes it. At most
-max_states states, the least recently used goes first (Generator.max_batch_size by default).
+Kept per state: one stash (the size of a checkpoint) and a copy of the ended job's partial page in a page
+of the bank, pages the page table gave up when the generator was made (PageTable.reserve_pages, one per
+state), so that neither the page table's eviction nor a defragmentation can take or move it: the copy is
+made when the job ends, before its pages go back to the page table (Cache.copy_page, both caches, the QSA
+raw-key ring with them). At most max_states states (Generator.max_batch_size by default,
+recurrent_exact_resume_states), the least recently used goes first.
 """
 
 from __future__ import annotations
@@ -39,10 +42,7 @@ class ExactState:
     prev_hash: bytes | None     # hash of the page before the partial one (None for the first page)
     p: int                      # the partial page's index in its sequence
     tokens: torch.Tensor        # the partial page's tokens with K/V, int64, 1-D, on the host
-    page: object                # the CachePage the ended job wrote them to
-    page_phash: bytes | None    # its hash once released (None until then)
-    page_index: int             # its physical index (defragmentation moves pages, and the QSA raw-key
-                                # ring of a partial block does not move with them)
+    slot: int                   # the bank page holding a copy of the partial page's K/V (both caches)
     stashed: dict               # the recurrent state at the end, as PairedState.stash() leaves it
 
     @property
@@ -53,18 +53,11 @@ class ExactState:
     def position(self) -> int:
         return self.p * PAGE_SIZE + self.n
 
-    def gone(self, pagetable) -> str | None:
-        """Why the partial page the ended job left no longer holds its K/V where it did, None if it does"""
-        page = self.page
+    def gone(self, pagetable = None) -> str | None:
+        """Why the state can no longer be resumed from, None if it can (the page table cannot take its bank
+        page: only letting the state go does)"""
         if self.stashed is None:
             return "dropped"
-        if self.page_phash is None or pagetable.unreferenced_pages.get(self.page_phash) is not page:
-            return "page_taken"
-        if page.page_index != self.page_index:
-            return "page_moved"
-        if page.kv_position < self.n or page.prev_hash != self.prev_hash or \
-                not torch.equal(page.sequence[0, :self.n].to(torch.long), self.tokens):
-            return "page_taken"
         return None
 
 
@@ -74,25 +67,33 @@ def _bump(d: dict, key: str):
 
 class ExactResume:
 
-    def __init__(self, max_states: int):
+    def __init__(self, max_states: int, bank: list[int]):
+        """bank: the physical pages the page table gave up for the states' partial pages
+        (PageTable.reserve_pages), at least max_states of them"""
         self.max_states = max(1, int(max_states))
+        assert len(bank) >= self.max_states, f"{len(bank)} bank pages for {self.max_states} states"
+        self.bank = list(bank)
+        self.free_slots = list(reversed(self.bank))
         self.states: "OrderedDict[int, ExactState]" = OrderedDict()
         self._next = 0
-        # kept: states left by ended jobs; t_keep: seconds spent copying them to RAM; resumed: jobs
-        # resumed from one; tokens: tokens those jobs did not read again; dropped: states let go
-        # (least recently used, replaced by the same end again, closed); not_kept / missed: why an
-        # ended job left none, why a job whose prompt matched one did not resume from it
-        self.stats = {"kept": 0, "t_keep": 0.0, "resumed": 0, "tokens": 0, "dropped": 0,
-                      "not_kept": {}, "missed": {}}
+        # kept: states left by ended jobs; t_keep: seconds spent copying them to RAM and their partial
+        # page to the bank; resumed: jobs resumed from one; tokens: tokens those jobs did not read again;
+        # dropped: states let go, of which evicted (the least recently used, to make room) and replaced
+        # (by the same end again, or by the end of the conversation's next turn), the rest at close;
+        # bank_pages: the pages the page table gave up for them; not_kept / missed: why an ended job left
+        # none, why a job whose prompt matched one did not resume from it
+        self.stats = {"kept": 0, "t_keep": 0.0, "resumed": 0, "tokens": 0, "dropped": 0, "evicted": 0,
+                      "replaced": 0, "bank_pages": len(self.bank), "not_kept": {}, "missed": {}}
 
     # ------------------------------------------------------------ a job ends
 
     def keep(self, job) -> ExactState | None:
         """
         The state at the end of a job that ended normally, its pages and recurrent state still its own
-        (before Job.deallocate_pages). None when the job leaves none: a job of several sequences or with
-        embeddings, a state that is not at the job's position, a last page that is complete (the page
-        checkpoints cover it), a page before it that is not complete and hashed
+        (before Job.deallocate_pages): the recurrent state copied to RAM, the partial page's K/V to a page
+        of the bank. None when the job leaves none: a job of several sequences or with embeddings, a state
+        that is not at the job's position, a last page that is complete (the page checkpoints cover it), a
+        page before it that is not complete and hashed
         """
         why = self._why_not(job)
         if why is not None:
@@ -106,20 +107,30 @@ class ExactResume:
         tokens = seq.sequence_ids.torch_slice(p * PAGE_SIZE, kv)[0].to("cpu", torch.long).clone()
         t0 = time.perf_counter()
         stashed = job.recurrent_state.stash()
-        self.stats["t_keep"] += time.perf_counter() - t0
-        st = ExactState(prev_hash = prev_hash, p = p, tokens = tokens, page = page, page_phash = None,
-                        page_index = page.page_index, stashed = stashed)
         # The same end again (a turn made twice) replaces the state it left before, and so does the end of a
         # job that resumed from a state: the conversation has moved on past it (a state per conversation)
         superseded = getattr(job, "exact_from", None)
         for k, old in list(self.states.items()):
             if old is superseded or (old.prev_hash == prev_hash and old.p == p and torch.equal(old.tokens, tokens)):
-                self._drop(k)
+                self._drop(k, "replaced")
+        while self.states and (len(self.states) >= self.max_states or not self.free_slots):
+            self._drop(next(iter(self.states)), "evicted")
+        slot = self.free_slots.pop()
+        try:
+            # Stream-ordered with the passes that wrote the page and with whatever writes it once the page
+            # table has it back (the same streams); a resume's copy out of a bank page is ordered the same way
+            for c in _caches(job.generator):
+                c.copy_page(c, page.page_index, slot, n)
+        except Exception:
+            self.free_slots.append(slot)
+            host_pool.give(stashed)
+            note_freed(stashed.get("checkpoint_size", 0))
+            raise
+        self.stats["t_keep"] += time.perf_counter() - t0
+        st = ExactState(prev_hash = prev_hash, p = p, tokens = tokens, slot = slot, stashed = stashed)
         self.states[self._next] = st
         self._next += 1
         self.stats["kept"] += 1
-        while len(self.states) > self.max_states:
-            self._drop(next(iter(self.states)))
         return st
 
     def _why_not(self, job) -> str | None:
@@ -154,18 +165,6 @@ class ExactResume:
             return "unhashed"
         return None
 
-    def released(self, st: ExactState | None):
-        """After Job.deallocate_pages: the partial page is unreferenced now, under the hash it keeps until
-        the page table takes it for something else"""
-        if st is None:
-            return
-        page = st.page
-        if page.ref_count != 0:
-            # (another job holds the page: its contents are that job's to change)
-            self._drop_state(st)
-            return
-        st.page_phash = page.phash
-
     # ------------------------------------------------------------ a job starts
 
     def find(self, job, seq, page_hashes: list) -> ExactState | None:
@@ -173,8 +172,8 @@ class ExactResume:
         The state a job's sequence can resume from: the same page before the partial page (its hash in
         page_hashes, the pages the page table may resume), the partial page's tokens at the start of that
         page of the prompt, and at least one token of the prompt after them for prefill to read (the MTP
-        head's carry, and the last token is the decode's), the page still where the ended job left it.
-        The longest such state; it becomes the most recently used
+        head's carry, and the last token is the decode's). The longest such state; it becomes the most
+        recently used
         """
         if len(job.sequences) != 1 or job.embeddings or not self.states:
             return None
@@ -182,8 +181,6 @@ class ExactResume:
         length = len(seq.sequence_ids)
         best_key, best = None, None
         for k, st in self.states.items():
-            if st.page_phash is None:
-                continue
             if st.p > len(page_hashes):
                 continue
             if st.p > 0 and page_hashes[st.p - 1] != st.prev_hash:
@@ -213,12 +210,10 @@ class ExactResume:
         page there, allocated by Sequence.allocate_pages, which left the job at st.p * PAGE_SIZE) and move
         it to the state's position; the job's recurrent state is restored from st.stashed by the caller
         """
-        gen = job.generator
         page = seq.allocated_pages[st.p]
         n = st.n
-        caches = [gen.cache] if not gen.draft_model else [gen.cache, gen.draft_cache]
-        for c in caches:
-            c.copy_page(c, st.page.page_index, page.page_index, n)
+        for c in _caches(job.generator):
+            c.copy_page(c, st.slot, page.page_index, n)
         page.prev_hash = st.prev_hash
         page.sequence[:, :n].copy_(st.tokens.view(1, -1))
         page.kv_position = n
@@ -235,21 +230,18 @@ class ExactResume:
 
     # ------------------------------------------------------------ housekeeping
 
-    def _drop(self, key: int):
+    def _drop(self, key: int, why: str | None = None):
         st = self.states.pop(key, None)
         if st is not None:
             self._release(st)
-
-    def _drop_state(self, st: ExactState):
-        for k, s in list(self.states.items()):
-            if s is st:
-                self._drop(k)
-                return
+            if why is not None:
+                self.stats[why] += 1
 
     def _release(self, st: ExactState):
         host_pool.give(st.stashed)
         note_freed(st.stashed.get("checkpoint_size", 0))
         st.stashed = None
+        self.free_slots.append(st.slot)
         self.stats["dropped"] += 1
 
     def size(self) -> int:
@@ -258,6 +250,11 @@ class ExactResume:
     def close(self):
         for k in list(self.states):
             self._drop(k)
+
+
+def _caches(gen) -> list:
+    """The caches a partial page's K/V lives in: the target's, and the draft model's (the MTP head's)"""
+    return [gen.cache] if not gen.draft_model else [gen.cache, gen.draft_cache]
 
 
 def _is_content_hash(h: bytes | None) -> bool:
