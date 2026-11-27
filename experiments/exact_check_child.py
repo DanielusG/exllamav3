@@ -610,6 +610,8 @@ class Runner:
             v["accepted"] = int(getattr(j, "accepted_draft_tokens", 0) or 0)
             v["rejected"] = int(getattr(j, "rejected_draft_tokens", 0) or 0)
             v["resumed_from_tail"] = getattr(j, "resumed_from_tail", None)
+            seqs = getattr(j, "sequences", None) or [None]
+            v["exact_resumed"] = getattr(seqs[0], "exact_resumed", None) is not None
             if v.get("cached_tokens") is None and hasattr(j, "cached_pages"):
                 v["cached_tokens"] = int(getattr(j, "cached_pages", 0)) * 256 + int(getattr(j, "cached_tokens", 0) or 0)
             if v["first_token"] is not None and v["enqueued"] is not None:
@@ -819,7 +821,7 @@ def run_stress(x, spec: dict) -> dict:
     s["slowest"] = [(t, op) for t, op in slow[:10]] + [(t, "iterate") for t in steps[-5:][::-1]]
     s["slowest"].sort(reverse = True)
     stats1 = x.stats()
-    for k in ("side", "stagger", "tail", "disk", "uncache", "recurrent"):
+    for k in ("side", "stagger", "tail", "disk", "uncache", "recurrent", "exact"):
         s[k] = numeric_delta(stats0.get(k), stats1.get(k))
     s["free_min"] = (x.memory() or {}).get("free_min")
     s["state"] = x.state()
@@ -1018,7 +1020,7 @@ class Child:
         for key, arg in (("stagger", "stagger_decode"), ("thread", "prefill_thread"), ("pipeline", "prefill_pipeline"),
                          ("tail", "recurrent_tail_checkpoint"), ("verify", "mtp_batched_verify"),
                          ("update", "mtp_batched_update"), ("window", "draft_window"),
-                         ("ckpt", "recurrent_checkpoint_in_pass")):
+                         ("ckpt", "recurrent_checkpoint_in_pass"), ("exact", "recurrent_exact_resume")):
             if sw.get(key):
                 if arg not in params:
                     raise RunError(f"questa libreria non ha Generator({arg})")
@@ -1063,7 +1065,7 @@ class Child:
         state = {}
         for name in ("stagger_decode", "prefill_thread", "prefill_pipeline", "tail_checkpoint_interval",
                      "mtp_batched_verify", "mtp_batched_update", "draft_window", "draft_window_schedule",
-                     "mm_content_hash", "recurrent_checkpoint_in_pass"):
+                     "mm_content_hash", "recurrent_checkpoint_in_pass", "recurrent_exact_resume"):
             if hasattr(gen, name):
                 state[name] = getattr(gen, name)
         # The embeddings' content digests: process-wide, and left on by a generator made with mm_content_hash
@@ -1127,6 +1129,13 @@ class Child:
             gen.recurrent_checkpoint_in_pass = ckpt
         elif ckpt:
             raise RunError("questa libreria non ha il checkpoint ricorrente dentro la passata")
+        # The exact resume of the next turn (generator/exact_resume.py): off unless the run asks for it, on a
+        # generator made with it (the switch is read when a job ends and when one is allocated)
+        exact = bool(sw.get("exact", False))
+        if getattr(gen, "exact_resume", None) is not None:
+            gen.recurrent_exact_resume = exact
+        elif exact:
+            raise RunError("questo generatore non ha la ripresa esatta (fatto senza recurrent_exact_resume)")
         gen.max_chunk_size = int(sw.get("chunk") or base["chunk"])
         if base.get("stagger_min_jobs") is not None:
             gen.stagger_min_jobs = int(sw.get("stagger_min_jobs") or base["stagger_min_jobs"])
@@ -1188,6 +1197,10 @@ class Child:
         in RAM goes, through the library's own prune with a page table that calls them all
         stranded (as the fork's benches did; the page table itself is left alone)."""
         gen = self.gen
+        # The end states an earlier job left (the exact resume) go too: from the first token means from there
+        er = getattr(gen, "exact_resume", None)
+        if er is not None:
+            er.close()
         rc = getattr(gen, "recurrent_cache", None)
         if rc is None:
             return None
@@ -1216,6 +1229,14 @@ class Child:
         rc = getattr(gen, "recurrent_cache", None)
         if rc is not None and isinstance(getattr(rc, "metrics", None), dict):
             out["recurrent"] = dict(rc.metrics)
+        # The exact resume's counters, the reasons one key each
+        ers = getattr(gen, "exact_resume_stats", None)
+        if isinstance(ers, dict):
+            e = {k: v for k, v in ers.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+            for group in ("not_kept", "missed"):
+                for k, v in (ers.get(group) or {}).items():
+                    e[f"{group}_{k}"] = v
+            out["exact"] = e
         # The streamed layers planned at the cards' own threshold and at the lower one beside a
         # decode (the fork's EXL3_MOE_STREAM_T_BESIDE: MoeCpuHost.beside_stats, per lane),
         # summed over the hosts and the lanes; only with a host made with the variable
@@ -1257,6 +1278,7 @@ class Child:
         out["stagger"] = bool(getattr(gen, "stagger_decode", False))
         out["tail"] = getattr(gen, "tail_checkpoint_interval", None)
         out["ckpt"] = getattr(gen, "recurrent_checkpoint_in_pass", None)
+        out["exact"] = getattr(gen, "recurrent_exact_resume", None)
         out["head_first"] = getattr(gen, "_pipe_head_first", None)
         hosts = self.moe_hosts()
         if any(getattr(h, "beside_stats", None) is not None for h in hosts):

@@ -148,9 +148,12 @@ class QSAPlanes:
         super().copy_page(source, from_page, to_page, num_tokens)
         if self.raw_tail:
             # The whole ring: it holds the destination's partial block only if the source wrote
-            # it among its last raw_tail positions. The one caller that copies a partial block,
-            # the prompt cache's partial-page reuse, runs for models without recurrent states,
-            # for which Cache refuses the ring
+            # it among its last raw_tail positions. The prompt cache's partial-page reuse runs for
+            # models without recurrent states, for which Cache refuses the ring; the fork's exact
+            # resume (generator/exact_resume.py) copies the page an ended job wrote last, whose
+            # last positions are its last tokens and at most a speculative window past them, which
+            # the ring is sized for (check_raw_tail), and not after a defragmentation (the ring
+            # does not move with its page)
             self.raw_k[to_page].copy_(source.raw_k[from_page], non_blocking = True)
         else:
             self.raw_k[to_page, :num_tokens].copy_(source.raw_k[from_page, :num_tokens], non_blocking = True)

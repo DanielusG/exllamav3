@@ -290,6 +290,10 @@ class Sequence:
         # the prev_hidden shift in update_kv_from_target. None until first prefill chunk runs.
         self.mtp_carry_hidden = None
 
+        # Fork (Generator.recurrent_exact_resume): the state an ended job left that allocate_pages resumed
+        # this sequence from (generator/exact_resume.py), None otherwise
+        self.exact_resumed = None
+
 
     def prepare(self, has_prefix_token: bool, max_new_tokens: int, content_hash: bool = False):
         self.page_hashes = []
@@ -333,7 +337,17 @@ class Sequence:
         pagetable: PageTable,
         recurrent_cache: None | RecurrentCache,
         protected_hashes: set | None = None,
+        exact = None,
     ):
+        """
+        exact (fork, Generator.recurrent_exact_resume): an ExactState (generator/exact_resume.py) the sequence
+        may resume from, at its partial page exact.p. The page before it then counts as resumable, its state
+        standing in for a checkpoint there, and when the page table resumes exactly the pages before the
+        partial one and the ended job's partial page is still where it left it, the state is returned as the
+        stash to restore and exact_resumed set; the caller moves the sequence to the state's position
+        (ExactResume.resume). Otherwise the resume is the regular one.
+        """
+        self.exact_resumed = None
         if self.max_cached_pages is None:
             page_hashes = self.page_hashes
         else:
@@ -348,6 +362,10 @@ class Sequence:
             for pi, ph in enumerate(page_hashes):
                 if recurrent_cache.has(ph):
                     recurrent_pages.append(pi)
+            # (in order: the page table takes the last one below its cached prefix)
+            if exact is not None and 0 < exact.p <= len(page_hashes) and exact.p - 1 not in recurrent_pages:
+                recurrent_pages.append(exact.p - 1)
+                recurrent_pages.sort()
             # CPU-tier restores past the last checkpoint can't advance the resume point; replay prefill
             # rewrites those pages anyway
             restore_limit = (max(recurrent_pages) + 1) if recurrent_pages else 0
@@ -371,7 +389,11 @@ class Sequence:
         # is left, start from the beginning. The pages after the resume point stay allocated, and the replay
         # prefill writes them again, as it does when the page table limits the prefix to the last checkpoint.
         stashed_recurrent_state = None
-        if recurrent_cache is not None:
+        if recurrent_cache is not None and exact is not None and cached_pages == exact.p and \
+                exact.gone(pagetable) is None:
+            self.exact_resumed = exact
+            stashed_recurrent_state = exact.stashed
+        elif recurrent_cache is not None:
             while cached_pages > 0:
                 stashed_recurrent_state = recurrent_cache.get_stashed(page_hashes[cached_pages - 1])
                 if stashed_recurrent_state is not None:

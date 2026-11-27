@@ -48,6 +48,11 @@ Scenarios (--scenarios):
      EXL3_MOE_COOP_WIDE=1, the coop launcher's wide tile): the same forced decode runs, a job alone
      and two in one batch with W=3 and W=1 drafts (2 to 8 rows), in a process without and one with
      the variables, judged within the noise of the shape and batch meters
+  15 (on request) the next turn resumed at the exact end of the previous one
+     (Generator.recurrent_exact_resume): the first turn with the switch on and off, the next turn
+     resumed at its end against resumed as upstream (from the previous answer's last page boundary),
+     within the noise of the same turn from its first token, on the prefill thread and with two
+     chunks in flight
 
 Run it with the production server STOPPED (it needs the cards), with the Python of the
 environment that has the wheel of BASE_RELEASE, from any directory (FORK.md, "The overnight exact
@@ -501,6 +506,7 @@ SCENARIO_TITLES = {
     12: "Il kernel MoE del decode con un'altra variabile d'ambiente",
     13: "Checkpoint ricorrente dell'ultima pagina preso dentro la passata",
     14: "Checkpoint a fine pezzo copiato dalla passata: i pezzi in volo lo attraversano",
+    15: "Il turno dopo ripreso alla fine esatta di quello prima",
 }
 
 
@@ -1024,6 +1030,9 @@ def build_plan(args) -> dict:
     # ---------------------------------------------------------------- scenario 14
     if 14 in sc:
         s14_plan(args, procs, comps)
+    # ---------------------------------------------------------------- scenario 15
+    if 15 in sc:
+        s15_plan(args, procs, comps)
 
     return {"procs": [pr.as_dict() for pr in procs], "comparisons": comps, "scenarios": sorted(sc)}
 
@@ -1340,6 +1349,81 @@ def parse_windows_list(text: str) -> list:
 # caches made for W, the shape meter
 S9_PROD = {"stagger": True, "thread": True, "pipeline": True, "tail": True}
 S9_JOBS = ("a", "abc", "doc", "turn")
+
+
+def s15_plan(args, procs: list, comps: list):
+    """
+    Scenario 15: the next turn of a conversation resumed at the exact end of the previous one
+    (Generator.recurrent_exact_resume, generator/exact_resume.py) against the regular resume, from the
+    previous answer's last page boundary. A document and a forced answer that ends --s15-answer tokens
+    later, inside a page (and, with the MTP head drafting, inside a window: the job ends with its state
+    and pages taken back to its last token); the first turn with the switch on against off (the switch
+    changes only what the job leaves when it ends); the next turn from its first token (repeated, and with
+    chunks of 2048: the meter), resumed as upstream, resumed at the end the first turn left (twice), and
+    so on the prefill thread and with two chunks in flight.
+    """
+    PA = "s15-fork"
+    W = args.warmup_tokens
+    on = {"exact": True}
+    p15 = doc("s15", doc_length(args.s15_last, args.s15_pages), 2)
+    turn_key = "turn/s15"
+    A = ref(PA, "s15.free", "x")
+    B = ref(PA, "s15.t2.full.free", "y")
+    turn_spec = {"kind": "turn", "base": p15, "answer": A, "suffix": TURN_SUFFIX}
+    fx = lambda: jobspec("x", p15, forced = A)
+    p = Proc(PA, "fork", [15], env = {"EXL3_DISK_CACHE_UNCACHE": "1"})
+    p.add(gen_step("g0", 15, switches = on))
+    p.add(run_step("s15.warm.1", 15, [jobspec("a", q(0), W)], warmup = True))
+    p.add(run_step("s15.free", 15, [jobspec("x", p15, args.s15_answer)]))
+    # The first turn: without the switch (twice: the floor) and with it
+    for k in (1, 2):
+        p.add(run_step(f"s15.t1.off{k}", 15, [fx()]))
+    p.add(run_step("s15.t1.on", 15, [fx()], switches = on))
+    # The next turn from its first token (the reference, repeated, and with chunks of 2048)
+    p.add(run_step("s15.t2.full.free", 15, [jobspec("y", turn_key, args.s15_next)]))
+    p.add(run_step("s15.t2.full.ref2", 15, [jobspec("y", turn_key, forced = B)]))
+    p.add(run_step("s15.t2.full.c2048", 15, [jobspec("y", turn_key, forced = B)], switches = {"chunk": 2048}))
+    # Resumed as upstream: the first turn, then the next one from what it left in the cache
+    p.add(run_step("s15.t2.off.prep", 15, [fx()]))
+    p.add(run_step("s15.t2.off", 15, [jobspec("y", turn_key, forced = B)], forget = False))
+    # Resumed at the exact end: twice, on the prefill thread, with two chunks in flight
+    for k, extra in (("1", {}), ("2", {}), ("thread", {"thread": True}), ("pipe", {"pipeline": True})):
+        sw = dict(on, **extra)
+        p.add(run_step(f"s15.t2.on{k}.prep", 15, [fx()], switches = sw))
+        p.add(run_step(f"s15.t2.on{k}", 15, [jobspec("y", turn_key, forced = B)], switches = sw, forget = False))
+    p.prompts = prompt_specs(p.steps, {turn_key: turn_spec})
+    procs.append(p)
+
+    t1_floor = (ref(PA, "s15.t1.off1", "x"), ref(PA, "s15.t1.off2", "x"))
+    on_floor = (ref(PA, "s15.t2.on1", "y"), ref(PA, "s15.t2.on2", "y"))
+    tmeter = [(ref(PA, "s15.t2.full.free", "y"), ref(PA, "s15.t2.off", "y")),
+              (ref(PA, "s15.t2.full.free", "y"), ref(PA, "s15.t2.full.c2048", "y"))]
+    end = prompt_spec_of(p15)["length"] + args.s15_answer - 1
+    comps += [
+        cmp(15, "s15.t1", f"risposta imposta ({args.s15_answer} token) al documento di "
+            f"{prompt_spec_of(p15)['length']} token: con l'interruttore contro senza",
+            ref(PA, "s15.t1.on", "x"), ref(PA, "s15.t1.off1", "x"), floor = t1_floor),
+        cmp(15, "s15.t2.full", "turno dopo da capo, ripetuto", ref(PA, "s15.t2.full.ref2", "y"),
+            ref(PA, "s15.t2.full.free", "y"), floor = None),
+        cmp(15, "s15.t2", f"turno dopo ripreso alla fine esatta del primo ({end} token, {end % 256} nell'ultima "
+            "pagina) contro ripreso come upstream, dall'ultimo confine di pagina",
+            ref(PA, "s15.t2.on1", "y"), ref(PA, "s15.t2.off", "y"), expect = "noise", yards = tmeter, drafts = False,
+            requires = {"exact": True}),
+        cmp(15, "s15.t2.rep", "la stessa ripresa esatta, ripetuta",
+            ref(PA, "s15.t2.on2", "y"), ref(PA, "s15.t2.on1", "y"), floor = None, requires = {"exact": True}),
+        cmp(15, "s15.t2.thread", "la ripresa esatta col prefill sul secondo thread, contro in linea",
+            ref(PA, "s15.t2.onthread", "y"), ref(PA, "s15.t2.on1", "y"), floor = on_floor,
+            requires = {"exact": True, "thread": "on"}),
+        cmp(15, "s15.t2.pipe", "la ripresa esatta con due pezzi in volo sulle due schede, contro in linea",
+            ref(PA, "s15.t2.onpipe", "y"), ref(PA, "s15.t2.on1", "y"), floor = on_floor,
+            requires = {"exact": True, "pipeline": "on"}),
+        {"kind": "resume", "scenario": 15, "id": "s15.resume",
+         "runs": [("ripreso alla fine esatta del primo turno", ref(PA, "s15.t2.on1", "y")),
+                  ("ripreso alla fine esatta, coi pezzi in volo", ref(PA, "s15.t2.onpipe", "y")),
+                  ("ripreso come upstream", ref(PA, "s15.t2.off", "y")),
+                  ("da capo", ref(PA, "s15.t2.full.free", "y"))]},
+        {"kind": "library", "scenario": 15, "id": "s15.library", "procs": {PA: "fork"}},
+    ]
 
 
 def s9_generators(args) -> dict:
@@ -2169,6 +2253,8 @@ def requirement_problems(req: dict, rec: dict, job: str, res: Results) -> list:
     j = job_view(rec, job) or {}
     if req.get("resumed") and not j.get("cached_tokens"):
         out.append("nessun token ripreso dalla cache")
+    if req.get("exact") and not j.get("exact_resumed"):
+        out.append(f"non ripreso alla fine esatta del turno prima (ripresi {j.get('cached_tokens')} token)")
     if req.get("resumed_from_tail") and not j.get("resumed_from_tail"):
         out.append(f"non ripreso da un checkpoint di coda (ripresi {j.get('cached_tokens')} token)")
     same = req.get("same_resume")
@@ -2667,6 +2753,7 @@ SWITCHES_OFF = {
     # The decode step's host fast path (EXL3_HOST_FASTPATH, read at import by the modules that have one)
     "host_fastpath": False,
     "recurrent_checkpoint_in_pass": False,
+    "recurrent_exact_resume": False,
 }
 
 
@@ -2974,6 +3061,18 @@ SCENARIO_TEXT = {
         "la pipeline garantisce già); i checkpoint a ogni posizione d'intervallo e all'ultima pagina, tensore per "
         "tensore. Errore se il giro coi pezzi in volo e la cattura non ha copiato checkpoint a fine pezzo o non ha "
         "pianificato più pezzi in anticipo del giro senza la cattura.",
+    15: "Il turno dopo di una conversazione ripreso alla fine esatta di quello prima (`recurrent_exact_resume`, "
+        "`EXL3_RECURRENT_EXACT_RESUME`): il job che finisce lascia in RAM lo stato ricorrente alla sua fine e la sua "
+        "ultima pagina parziale, e il turno dopo, se il prompt ha le stesse pagine e gli stessi token, copia la K/V di "
+        "quella pagina, ripristina lo stato e legge solo ciò che segue, dove upstream riparte dall'ultimo confine di "
+        "pagina e rilegge fino a 255 token della risposta. Un processo del fork, un documento e una risposta imposta "
+        "che finisce dentro una pagina (con la testa MTP che bozza, anche dentro una finestra: il job finisce con "
+        "stato e pagine riportati al suo ultimo token). Atteso **identico**: il primo turno con l'interruttore contro "
+        "senza (cambia solo ciò che il job lascia quando finisce), la ripresa esatta ripetuta, sul thread di prefill e "
+        "con due pezzi in volo. Atteso solo **entro il rumore**: la ripresa esatta contro quella di upstream (i token "
+        "della pagina parziale hanno la K/V e lo stato calcolati dal decode, passate di 1 + W righe, invece che "
+        "rifatti da un pezzo di prefill), contro il metro dello stesso turno da capo, ripreso come upstream e con "
+        "pezzi di 2048. Errore se il turno non è ripreso alla fine esatta.",
 }
 
 # Scenario 9's sub-tables: (group, title, what it compares, the verdict expected and why)
@@ -4090,6 +4189,12 @@ def parse_cli(argv: list | None = None):
                     help = "pagine intere del documento dello scenario 14 (default 161: con pezzi da 4096 e checkpoint "
                            "ogni 8192 i checkpoint d'intervallo a 32768 e 40960, l'ultimo confine dentro l'ultimo pezzo)")
     ap.add_argument("--s14-last", type = int, default = 44, help = "token dopo l'ultimo confine di pagina nel documento")
+    ap.add_argument("--s15-pages", type = int, default = 40, help = "pagine intere del documento dello scenario 15")
+    ap.add_argument("--s15-last", type = int, default = 99, help = "token dopo l'ultimo confine di pagina nel documento")
+    ap.add_argument("--s15-answer", type = int, default = 337,
+                    help = "token della risposta imposta nello scenario 15 (default 337: il primo turno finisce 180 "
+                           "token dentro una pagina)")
+    ap.add_argument("--s15-next", type = int, default = 32, help = "token del turno dopo nello scenario 15")
     ap.add_argument("--s14-answer", type = int, default = 64, help = "token della risposta imposta nello scenario 14")
     ap.add_argument("--s6-rounds", type = int, default = 4)
     ap.add_argument("--s6-tokens", type = int, default = 160)
