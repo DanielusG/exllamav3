@@ -1353,6 +1353,7 @@ class Child:
             prompt_ids = self.prompts.ids, prompt_ids_text = self.prompts.encode,
             forced_tokens = self.forced_tokens, digester = lambda: Digester(self.torch, self.vocab, self.spec.get("top_k", 4)),
             apply_switches = self.apply_switches, forget = self.forget, stats = self.stats, state = self.state,
+            take_partial_pages = self.take_partial_pages,
             placement = self.placement if self.spec.get("sweeps", "frozen") == "frozen" else (lambda: None),
             reset_memory = self.reset_memory, sample_memory = self.sample_memory, memory = self.memory,
             disk_metrics = self.disk_metrics, run_timeout = 3 * 3600.0,
