@@ -33,7 +33,9 @@ wheel: the 1.6.2 sources call extension functions the 1.5.4 one does not have
 1.6.2 one does not have (`routing_ds3_group`, `routing_gemv_f32`, for Ling 3.x's grouped router),
 and 1.6.3's top-P convention is in the fused sampler's kernel (`sampling_fused.cu`) as well as
 in the Python samplers. Without the `PYTHONPATH` entry the same environment runs stock upstream
-1.6.3.
+1.6.3. The one exception is the branch `cpu-pair-kernel`, which carries native code from upstream
+and runs on an extension built here ("Upstream's paired CPU expert kernels, on an extension built
+here", below).
 
 The expert frequency profile: upstream's own fixes are on this base. 1.6.3 has the fix of #515
 (345eca1c, the profile's persistence: "What changed with 1.6.3" under the placement weight) and
@@ -105,6 +107,66 @@ feature has not yet run on this base, that is about its measures and checks.
 `cache_keepalive.yml` (the keepalive of that build's compiler cache, new in 1.6.x). Nothing here
 is released as a wheel, and a push that carries a workflow file needs a token with the
 `workflow` scope.
+
+### Upstream's paired CPU expert kernels, on an extension built here (branch `cpu-pair-kernel`, no switch)
+
+The first native change of this fork. It is upstream's own code: commits d4117b7b ("CPU MoE: New
+paired kernels on AVX2 and AVX512-BW") and abdb6331 (its clang fix) of v1.6.6, cherry-picked onto
+`exact-resume` (the fork's native sources were v1.6.3's until then). Only
+`exllamav3_ext/cpu/moe_mul1.cpp` changes. On AVX2, two rows of a weight tile share one register
+and one `vpmaddwd` per token row folds both: "half the per-token work of avx2_accum_row, which
+bounds the multi-token rows" (upstream's comment), at every row count at 1 and 2 bits. Multi-row
+decode jobs also take the two-dispatch path, which 1.6.3 used only for one row. Upstream states
+the integer sums are the same, so the outputs match bit for bit.
+
+**Why.** An nsys trace of production's decode (2026-11-27, Flash-Next 2.18bpw, one request, 4 rows
+a step, hit 0.905) showed the CPU expert worker as the limit of every MoE layer:
+- the card's own routed experts took 255 us a layer;
+- the CPU's result was ready 365 us after the issue, nearly all of it compute (the worker's
+  `EXL3_MOE_HANDOFF_PROF`: 344 us a job, ~30 us of handoff), at 16 GB/s at 4 rows against 54 for
+  the RAM;
+- the card waited 6.9 ms a step for it.
+
+**The build.** The extension is built from the branch and put at the checkout's root, so that the
+`PYTHONPATH` entry that loads this checkout loads it too, in the server and in the CPU worker
+process (`.gitignore` already keeps `exllamav3_ext.cpython-*.so` out). The build recipe, as on
+2026-10-11 (the system's nvcc 13.4 does not compile torch 2.11's headers):
+- the toolchain: `conda create -p ~/exl3-build/cuda132 -c nvidia/label/cuda-13.2.0 -c conda-forge
+  cuda-nvcc cuda-cudart-dev cuda-cccl libcublas-dev libcurand-dev cuda-driver-dev
+  libcusparse-dev libcusolver-dev`;
+- the environment: `CUDA_HOME` and `PATH` to it, `CPATH=$CUDA_HOME/targets/x86_64-linux/include`,
+  gcc-13 as `CC`, `CXX` and `CUDAHOSTCXX`;
+- `TORCH_CUDA_ARCH_LIST=12.0`, the two 5060 Ti only;
+- `CUDA_VISIBLE_DEVICES=` (torch would otherwise open a CUDA context to query the cards);
+- `python setup.py build_ext --inplace` with the `tabbyapi` environment's Python;
+- 191 steps in 204 s at `MAX_JOBS=14`, with production stopped.
+
+A build beside production must not be capped without swap: a scope with `MemoryMax=8G
+MemorySwapMax=0` thrashed and did 9 steps in 13 minutes.
+
+**Numbers.**
+- Bench of the worker's entry point (`exl3_moe_cpu_forward`):
+  - synthetic Flash-Next layers (H 2560, I 640, 2 bit), 12 threads, 236 MB working set, production
+    stopped;
+  - time per job against the wheel's: 0.41-0.64 at 1-4 rows, 2-6 experts.
+- Outputs:
+  - identical bit for bit to the v1.6.3 `moe_mul1.cpp` built with the same toolchain;
+  - both differ from turboderp's wheel at the last bit of fp32 (relative rms 4e-8, 93-94% of the
+    values equal). That is the compiler, not the kernel. The rest of the extension, the GPU
+    kernels included, is compiled by this toolchain too.
+- In the server (a test instance with production's flags under nsys, the worker's profilers on,
+  `EXL3_DRAFT_WINDOW_SCHEDULE=3`, the same prompt and placement), against the wheel:
+  - a 4-row step: 45.1 -> 41.0 ms median;
+  - the wait for the CPU: 6.9 -> 2.6 ms a step;
+  - a worker job: 344 -> 218 us, at 28 GB/s;
+  - decode over the request: 70.9 -> 81.9 tok/s.
+- How much of the gain is the kernel and how much the compiler is not settled (the second bench
+  ran beside live traffic).
+
+**In production** since 2026-11-27 11:24: checkout `~/Desktop/exllamav3` on this branch with the
+built `.so` at its root.
+
+**Rollback.** Remove the `.so` (the wheel's comes back) or check out `exact-resume`, then restart.
 
 ### A page a prompt chunk has written is not handed back (a fix: no switch)
 
