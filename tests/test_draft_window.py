@@ -759,3 +759,122 @@ def test_the_generator_reads_the_schedule_from_the_environment_only():
     assert 'self.draft_window_schedule = parse_schedule(os.environ.get("EXL3_DRAFT_WINDOW_SCHEDULE"))' in src
     assert "schedule = self.draft_window_schedule," in src
     assert GEN.Generator.draft_window_schedule is None
+
+
+# --------------------------------------------------------------------------------------------
+#   A fixed cost per row in place of the curve (draft_window = "linear")
+# --------------------------------------------------------------------------------------------
+
+def linear_policy(row_cost = DW.ROW_COST, windows = None):
+    p = DW.DraftWindowPolicy(windows, row_cost = row_cost)
+    p.calibrator = FakeCalibrator()
+    return p
+
+
+def test_linear_chooses_against_the_fixed_cost_per_row():
+    p = linear_policy(0.35)
+    # T = 1, 1.35, 1.70, 2.05 for W = 0..3 with one job
+    assert [p.linear_time(1, w) for w in range(4)] == pytest.approx([1.0, 1.35, 1.70, 2.05])
+    # Sure drafts take the longest window
+    assert choose(p, [0.9, 0.9, 0.9]) == (3, 3)
+    # 0.75 a position: 2.31 / 1.70 beats 1.75 / 1.35 and the 2.73 / 2.05 predicted for a third
+    assert choose(p, [0.75, 0.75, 0.75]) == (2, 2)
+    # Doubtful first draft: nothing verified, the head stops after the first position
+    assert choose(p, [0.3, 0.9, 0.9]) == (0, 1)
+    # A doubtful second: the first is verified, the third never drafted
+    assert choose(p, [0.75, 0.2, 0.9]) == (1, 2)
+    # A row that costs little lets doubtful drafts in (1.39 / 1.10 beats 1.3 / 1.05 and 1.42 / 1.15)
+    assert choose(linear_policy(0.05), [0.3, 0.3, 0.3]) == (2, 2)
+
+
+def test_linear_allows_no_window_past_the_fast_kernels_rows():
+    p = linear_policy()
+    for n, want in ((1, [0, 1, 2, 3]), (2, [0, 1, 2, 3]), (3, [0, 1]), (4, [0, 1]), (5, [0]), (9, [0])):
+        dw = p.begin("r", n, 3, None, timed = True)
+        assert dw.allowed == want and dw.target is None
+        assert all(n * (1 + w) <= DW.ROWS_MAX for w in dw.allowed) or dw.allowed == [0]
+    assert p.stats["row_capped"] == 4
+    # Sure drafts with three jobs: the longest window under 8 rows
+    assert choose(p, [0.99, 0.99, 0.99], n = 3)[0] == 1
+    # Seven draft tokens for one job are 8 rows: allowed
+    assert p.begin("r", 1, 7, None, timed = True).allowed == list(range(8))
+    assert p.begin("r", 1, 8, None, timed = True).allowed == list(range(8))
+
+
+def test_linear_explores_nothing_and_ignores_the_curve():
+    # A curve that says the longer windows are dreadful (what a stale median says)
+    p = policy_with(lambda w: 25 + (50 if w >= 2 else 7 * w))
+    assert choose(p, [0.9, 0.9, 0.9])[0] == 1
+    p.set_row_cost(0.35)
+    assert p.stats["policy"] == "linear" and p.stats["row_cost"] == 0.35
+    assert choose(p, [0.9, 0.9, 0.9]) == (3, 3)
+    # Nothing is explored, even in a step that could be timed with windows never measured
+    q = linear_policy()
+    for n in (1, 2, 3):
+        for _ in range(50):
+            dw = q.begin("r", n, 3, None, timed = True)
+            assert dw.target is None and dw.known
+    # Back to the curve: its times were kept
+    p.set_row_cost(None)
+    assert p.stats["policy"] == "cost" and p.stats["row_cost"] is None
+    assert choose(p, [0.9, 0.9, 0.9])[0] == 1
+
+
+def test_linear_keeps_the_cap_beside_a_prompt_chunk_and_the_restricted_windows():
+    p = linear_policy(windows = [1, 3])
+    assert p.begin("r", 1, 3, None, timed = True).allowed == [1, 3]
+    dw = p.begin("r", 2, 3, 1, timed = True)
+    assert dw.allowed == [1] and dw.capped
+
+
+def test_parse_row_cost():
+    assert DW.parse_row_cost("0.2") == 0.2 and DW.parse_row_cost(1) == 1.0
+    for bad in (0, -0.1, "nan", "inf", "x"):
+        with pytest.raises(ValueError):
+            DW.parse_row_cost(bad)
+    with pytest.raises(ValueError):
+        DW.DraftWindowPolicy(row_cost = 0)
+
+
+@pytest.mark.parametrize("verify,update", [(False, False), (True, True)])
+@pytest.mark.parametrize("names", ["a", "abc"])
+def test_greedy_tokens_are_the_same_with_the_linear_window(clock, rounds, names, verify, update):
+    kw = dict(verify = verify, update = update)
+    ref, _, _ = run(names, policy = False, **kw)
+    out, g, _ = run(names, clock, cost = steep, policy = False, setup = lambda g: setattr(g, "draft_window", "linear"),
+                    **kw)
+    assert out == ref
+    st = g.draft_window_stats
+    assert st["policy"] == "linear" and st["row_cost"] == DW.ROW_COST
+    assert st["steps"] > 50 and st["explored"] == 0
+    # Never more than 8 rows, whatever the jobs
+    assert rounds and all(n * (1 + w) <= DW.ROWS_MAX for n, w, _, _ in rounds)
+    assert not any(explored for _, _, explored, _ in rounds)
+    if names == "abc":
+        assert {w for n, w, _, _ in rounds if n == 3} <= {0, 1}
+    if update:
+        assert g.draft_model.poisoned == 0
+
+
+def test_switched_between_cost_and_linear_while_jobs_run(clock):
+    def script(g, jobs, n, add):
+        g.draft_window = "linear" if (n // 40) % 2 else "cost"
+
+    ref, _, _ = run("abc", policy = False, update = True)
+    out, g, _ = run("abc", clock, cost = steep, update = True, script = script)
+    assert out == ref
+    assert g.draft_model.poisoned == 0
+    assert g.draft_window_stats["steps"] > 50
+
+
+def test_the_generator_reads_the_row_cost_from_its_argument_or_the_environment():
+    """Generator.__init__ (not run by the toy): draft_window "linear" accepted, draft_row_cost from
+    the argument, else EXL3_DRAFT_ROW_COST, else ROW_COST, through parse_row_cost; the policy is
+    given it (_dw_policy)"""
+    src = open(GEN.__file__).read()
+    assert 'if draft_window not in ("fixed", "cost", "linear"):' in src
+    assert 'draft_row_cost = os.environ.get("EXL3_DRAFT_ROW_COST", "").strip() or ROW_COST' in src
+    assert "self.draft_row_cost = parse_row_cost(draft_row_cost)" in src
+    assert GEN.Generator.draft_row_cost == DW.ROW_COST
+    import inspect
+    assert "draft_row_cost" in inspect.signature(GEN.Generator.__init__).parameters

@@ -1878,6 +1878,45 @@ changes, never entered without a schedule, and over the toy generator with sched
 same tokens as a fixed window, the windows taken those of the schedule, the positions drafted
 `max(1, W)`. Marked `nogpu`; run with `--noconftest` without the compiled extension.
 
+### The draft window against a fixed cost per row (`Generator(draft_window = "linear", draft_row_cost = r)`, `EXL3_DRAFT_WINDOW=linear`, `EXL3_DRAFT_ROW_COST`)
+
+Off by default; with it off nothing changes. In the server: `--draft-window linear`,
+`--draft-row-cost` (rule 32 of its `AGENTS.md`). Written on 2026-11-27 on `master` e8e81046.
+
+**Why.** In production (Flash-Next, two RTX 5060 Ti, `--max-batch-size 2`, 2026-11-26/27) the
+cost policy's curve held, with 32 samples each, W=0 37.9 ms, W=1 27.5, W=2 73.8, W=3 96.4: the
+windows past 1 had been timed in slower stretches (an expert placement that did not fit the text)
+and a window not taken gets one sample every 512 to 16 x 512 steps against a median of 32, so the
+policy verified at most one draft for hours, 1.5-1.75 tokens a step against 2.2-2.5 before (decode
+39-50 tok/s against 60-63). W=0 slower than W=1 shows the medians were stale. The windows forced in
+turn the same night (the test hook, `0,1,2,3`, one request, greedy): 25.6, 32.7, 42.8, 52.1 ms at
+18k context (25-26, 33-35, 40-44, 50-51 at 8k): about 9 ms a row, no cliff below 8 rows.
+
+**What it does.** Everything of the cost policy (the calibrated confidences, the choice as the
+head drafts, W = 0, the fold, the cap beside a prompt chunk, the staggered groups, no readback of
+its own) with T(n, W) = 1 + r x (n x (1 + W) - 1) in place of the measured times: a step's time
+relative to a one-row step, each row of the verification pass past the first costing r of it.
+Windows that would take more than `ROWS_MAX` (8) rows are not allowed (the fast kernels' limit:
+`MAX_BSZN` of the MoE decode, `FUSED_MAX_R` of the hyperconnections, `MAX_BSZ` of the attention
+graph), since no measure shows the cliff any more; `draft_window_stats["row_capped"]` counts the
+steps so limited. Nothing is explored. Steps are still timed (`point`), so the stats' `curve` holds
+the windows taken, for reading only. `draft_window_stats` gains `policy` (`"cost"`/`"linear"`)
+and `row_cost`. `r` defaults to `ROW_COST` = 0.35 (9 / 25.6 from the measure above); with it a
+drafted position pays from an estimated probability of being reached of about 0.28 for the first
+and about 0.5 for the next ones; with two jobs at most W=3, three or four W=1, five or more W=0.
+Both `draft_window` and `draft_row_cost` can change between steps (`_dw_policy` gives the policy
+the current model; the curve's times are kept across a switch). `parse_row_cost` refuses anything
+not above 0 (and inf, nan): an invalid `EXL3_DRAFT_ROW_COST` makes the constructor raise.
+
+Tests (no GPU): `tests/test_draft_window.py`: the choice against the model (sure, middling,
+doubtful first, doubtful second drafts, a cheap row), the rows cap per number of jobs, nothing
+explored and the stale curve ignored, the switch back to the curve keeping its times, the cap
+beside a chunk and the restricted windows, the parsing; over the toy generator the same greedy
+tokens as without the policy (one and three jobs, with and without both MTP decode switches), never
+more than 8 rows, no exploration; switched between `cost` and `linear` while jobs run; the
+constructor's argument and environment variable (read from the source, the toy does not run
+`__init__`).
+
 ### Raw keys of the block being built only (`Cache(qsa_raw_tail = True)`, `EXL3_QSA_RAW_TAIL=1`)
 
 Off by default; with it off the cache layers, the kernels and the decode graph are upstream's. For
