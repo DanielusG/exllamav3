@@ -28,6 +28,7 @@ def load():
         sys.modules[full] = m
     stub = types.ModuleType(f"{PKG}.util.device_copy")
     stub.to_device = lambda t, device: t
+    stub.host_to_device = lambda t, device: t        # (1.6.9: util/tensor.py imports it)
     sys.modules[stub.__name__] = stub
 
     def real(name):
@@ -126,7 +127,9 @@ def test_a_chunk_says_how_long_it_is():
     # runs it carries the chunk's length (Job needs the extension to be imported, so this
     # reads the source: the attribute is set on the yielded function, before the yield)
     src = open(os.path.join(REPO, "exllamav3", "generator", "job.py")).read()
-    body = src.split("def _prefill_co(self, results: list, at: int | None = None):", 1)[1].split("\n    def ", 1)[0]
+    # (1.6.9: the chunk size a caller may give, upstream's prefill(results, chunk_size))
+    body = src.split("def _prefill_co(self, results: list, at: int | None = None, chunk_size: int | None = None):",
+                     1)[1].split("\n    def ", 1)[0]
     assert body.count("sent = yield run") == 1
     before = body.split("sent = yield run", 1)[0]
     after_run = before.split("def run():", 1)[1]
@@ -135,6 +138,7 @@ def test_a_chunk_says_how_long_it_is():
     # whether its record takes a checkpoint, its passes in pieces, and the mark of a chunk
     # planned ahead of its record
     for line in ("run.end = prefill_end", "run.checkpoint = recurrent_last_page",
-                 "run.halves = (first, rest, after) if self.generator.mtp_draft else None",
+                 # (1.6.9: the head's update only for a chunk whose output is read, to_output)
+                 "run.halves = (first, rest, after) if gen.mtp_draft and to_output else None",
                  "run.followed = False"):
         assert line in after_run

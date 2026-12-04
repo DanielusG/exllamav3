@@ -5,7 +5,7 @@ if TYPE_CHECKING:
     from .generator import Generator
 from ..constants import PAGE_SIZE
 import numpy as np
-from .pagetable import Sequence, tensor_hash_checksum, content_hash_checksum, random_hash
+from .pagetable import Sequence, tensor_hash_checksum, content_hash_checksum, random_hash, is_content_hash, prev_ids
 from .filter import Filter
 import random
 import time
@@ -15,7 +15,7 @@ from .sampler import Sampler, DefaultSampler
 from ..util.tensor import SeqTensor
 from ..model.forward_cursor import ForwardCursor
 from ..tokenizer import MMEmbedding
-from functools import lru_cache
+from functools import lru_cache, partial
 from ..util import profile_opt
 
 
@@ -71,7 +71,7 @@ class Job:
         banned_strings: list[str] | None = None,
         embeddings: list[MMEmbedding] | None = None,
         max_rq_tokens: int | None = None,
-        stop_on_loop: tuple[int, int] = None,
+        stop_on_loop: bool | dict | tuple = False,
         rq_state: dict | None = None,
         **kwargs
     ):
@@ -142,8 +142,10 @@ class Job:
             the full cache size without limiting concurrency for other jobs.
 
         :param stop_on_loop:
-            Tuple of (window_size: int, min_reps: int), or None. If enabled, generation will end if the last
-            window_size tokens sampled make up >= min_reps consecutive instances of a looping string.
+            End generation (eos_reason "loop_detected") when the output settles into repeating the same text, exactly
+            or nearly, with nothing else happening in between. True enables it with the default LoopDetector settings,
+            a dict passes LoopDetector keyword arguments. The legacy (window_size, min_reps) tuple is accepted and
+            treated as True; the detector has no fixed window. See generator/loop_detect.py for what is detected.
 
         :param rq_state:
             Internal, passed when job requeues itself
@@ -279,6 +281,7 @@ class Job:
         self.rq_prompt_tokens = rq_state.get("prompt_tokens")
         self.rq_cached = rq_state.get("cached")
         self.draft_stats = []
+        self.sparse_head_seeded = False
         self.cached_pages = 0
         self.cached_tokens = 0
         self.is_finished = False
@@ -311,6 +314,11 @@ class Job:
         # Recurrent state
         self.recurrent_state = None
         self.last_recurrent_checkpoint_pos = None
+        # Fork (tail checkpoint): where this job's last regular checkpoint is (Job._interval_due)
+        self.regular_checkpoint_pos = None
+        # Fork (prefill pipeline + checkpoint in pass): where a chunk planned ahead of its predecessor's record
+        # copies a regular checkpoint, which that record stashes (Job._interval_due)
+        self.planned_checkpoint_pos = None
         # Generator.tail_checkpoint_interval: the key of the checkpoint that follows this job while it
         # generates, of the one its prompt's last page got (each only when this job stashed it under a key
         # the cache did not have), and whether the job resumed from a checkpoint an earlier job left behind
@@ -318,24 +326,26 @@ class Job:
         self.tail_checkpoint_key = None
         self.prompt_tail_key = None
         self.resumed_from_tail = False
+        self.rolling_stash = None
 
-        # Loop detector
-        self.loop_detector = None
+        # Loop detector. A requeued job continues the detector of its first pass (whose input is the original
+        # prompt, so it is primed only there)
         self.stop_on_loop = stop_on_loop
-        if stop_on_loop:
-            window_size, min_reps = stop_on_loop
-            assert window_size > 1, "Loop detector window size cannot be less than 1"
-            assert 1 < min_reps < window_size, "Number of reps must be > 1, < window_size"
-            self.loop_detector = LoopDetector(window_size, window_size // min_reps)
+        self.loop_detector = rq_state.get("loop_detector")
+        if stop_on_loop and self.loop_detector is None:
+            self.loop_detector = LoopDetector(**stop_on_loop) if isinstance(stop_on_loop, dict) else LoopDetector()
+            self.loop_detector.prime(self.sequences[0].input_ids.torch())
 
         # N-gram automaton
         self.sam = rq_state.get("sam", None)
         self.sam_match = None
 
-        # MTP state. mtp_fold: the next draft the head's update already made for this job
+        # MTP state: the target's state for the last token in the cache, and any further exports for it.
+        # mtp_fold: the next draft the head's update already made for this job
         # (Generator.mtp_batched_update), for the position it was made at
         self.mtp_last_hidden = None
         self.mtp_fold = None
+        self.mtp_last_aux = []
 
 
     def get_pinned_logit_mask(self):
@@ -703,6 +713,17 @@ class Job:
         else:
             new_hash = tensor_hash_checksum(page_ids, last_hash)
 
+        # Fork: a page another job holds under the same hash, not ingested yet, that this page may not complete
+        # (upstream's copy below): the page then keeps the hash it has, and only this job reads it
+        other = self.pagetable.referenced_pages.get(new_hash)
+        if other is not None and other is not page and other.kv_position != PAGE_SIZE and \
+                self._keeps_page_apart(other):
+            if page_idx + 1 < len(seq.allocated_pages):
+                nxt = seq.allocated_pages[page_idx + 1]
+                nxt.prev_hash = old_hash
+                nxt.can_revert = False
+            return
+
         # A deferred page may already anchor a recurrent checkpoint, stashed under the hash it had when
         # the position crossed the boundary. Move it along so it stays findable under the final hash
         rc = self.generator.recurrent_cache
@@ -724,9 +745,20 @@ class Job:
         # If another referenced page has the same hash, switch to referencing that instead
         if new_hash in self.pagetable.referenced_pages:
             new_serial = page.access_serial
+            other = self.pagetable.referenced_pages[new_hash]
+            if other.kv_position != PAGE_SIZE:
+                # A job with this page in its prompt holds it under the same hash and hasn't ingested it yet
+                # (prompts take turns while other jobs generate): complete its page from this one
+                self.pipeline_flush()
+                for c in (self.generator.cache, self.generator.draft_cache):
+                    if c is not None:
+                        c.copy_page(c, page.page_index, other.page_index, PAGE_SIZE)
+                other.sequence.copy_(page_ids)
+                other.prev_hash = last_hash
+                other.kv_position = PAGE_SIZE
+                other.can_revert = False
             page.sub_ref()
-            page = self.pagetable.referenced_pages[new_hash]
-            assert page.kv_position == PAGE_SIZE
+            page = other
             seq.allocated_pages[page_idx] = page
             seq.build_block_index_tensor()
             page.add_ref(new_serial)
@@ -745,6 +777,26 @@ class Job:
             page = seq.allocated_pages[page_idx + 1]
             page.prev_hash = new_hash
             page.can_revert = False
+
+
+    def _keeps_page_apart(self, other) -> bool:
+        """
+        Fork: whether a page this job has just completed must not complete another job's prompt page `other`,
+        held under the same hash and not ingested yet (upstream's copy in hash_completed_page): `other` is
+        written in part already (an exact resume's partial page, Generator.recurrent_exact_resume, or a chunk
+        that ended inside it: the QSA raw-key ring of the copy, Cache(qsa_raw_tail), holds positions that are
+        not the ones its owner reads next), or a chunk of its job may be writing it on the prefill thread or
+        in the two-card pipeline, which pipeline_flush (upstream's pipeline only) does not wait for.
+        """
+        if other.kv_position != 0:
+            return True
+        gen = self.generator
+        under_way = ([gen._side] if getattr(gen, "_side", None) is not None else []) + list(getattr(gen, "_pipe", ()))
+        for p in under_way:
+            for s in p.job.sequences:
+                if any(pg is other for pg in s.allocated_pages):
+                    return True
+        return False
 
 
     def hash_deferred_pages(self):
@@ -1011,6 +1063,11 @@ class Job:
         return [dev[:, :n + r] for r in range(d + 1)]
 
 
+    def requeue_due(self):
+        """The accepted tokens have reached this segment's requeue point"""
+        return self.new_tokens > self.max_rq_tokens - self.rq_margin
+
+
     def receive_sample(
         self,
         logits: torch.Tensor | None,
@@ -1045,7 +1102,7 @@ class Job:
 
         # Accept token
         self.new_tokens += 1
-        requeue_now = self.new_tokens > self.max_rq_tokens - self.rq_margin
+        requeue_now = self.requeue_due()
 
         for seq in self.sequences:
 
@@ -1217,7 +1274,8 @@ class Job:
             self.held_k_tokens.append(next_k_tokens)
             self.held_k_probs.append(next_k_probs)
         if self.return_logits:
-            self.held_logits.append(logits[:1, :, :])
+            # (a head's output can be wider than the generator's padded vocabulary)
+            self.held_logits.append(logits[:1, :, :self.generator.padded_vocab_size])
 
         token = next_token.item()
 
@@ -1294,21 +1352,39 @@ class Job:
             replay_from = None
             if self.recurrent_state is not None:
                 target = self.sequences[0].kv_position - offset
+                # A rolling checkpoint past the target holds tokens that are about to go
+                if self.rolling_stash is not None and self.rolling_stash["position"] > target:
+                    self.drop_rolling_checkpoint()
                 # During draft verification the state runs ahead of the accepted K/V position, so rewind to the
                 # target position rather than by the checkpoint offset; every side of the pair must be able to
                 # roll back in place, else the pair is restored from a stash
                 if self.recurrent_state.can_rewind_to(target):
                     self.recurrent_state.rewind_to(target)
+                    # A checkpoint stashed past the target was of the tokens that are going
+                    if (self.last_recurrent_checkpoint_pos or 0) > target:
+                        self.last_recurrent_checkpoint_pos = None
+                    if (self.regular_checkpoint_pos or 0) > target:
+                        self.regular_checkpoint_pos = None
+                    if (self.planned_checkpoint_pos or 0) > target:
+                        self.planned_checkpoint_pos = None
                 else:
                     stashed = self.find_recurrent_stash(target)
                     self.free_recurrent_state()
                     if stashed is not None:
                         replay_from = stashed["position"]
                         self.recurrent_state = self.generator.recurrent_state_from_stashed(stashed, replay_from)
+                        # The rolling checkpoint isn't in the cache yet, so it doesn't count as the last one there
+                        # (which is below it), or it would be dropped instead of committed when the job ends
+                        if stashed is not self.rolling_stash:
+                            self.last_recurrent_checkpoint_pos = replay_from
+                        self.regular_checkpoint_pos = replay_from
+                        self.planned_checkpoint_pos = None
                     else:
                         replay_from = 0
                         self.recurrent_state = self.generator.new_recurrent_state()
-                    self.last_recurrent_checkpoint_pos = replay_from or None
+                        self.last_recurrent_checkpoint_pos = None
+                        self.regular_checkpoint_pos = None
+                        self.planned_checkpoint_pos = None
 
             for seq in self.sequences:
                 p_page = seq.kv_position // PAGE_SIZE
@@ -1340,6 +1416,7 @@ class Job:
             # target forward (or replay prefill) provides a fresh one. Signal the generator that any in-flight
             # draft verification window must be abandoned.
             self.mtp_last_hidden = None
+            self.mtp_last_aux = []
             self.checkpoint_rewound = True
             # Every deferred page held rewound tokens and was truncated above
             self.checkpoint["deferred_pages"].clear()
@@ -1463,6 +1540,7 @@ class Job:
             "cached": self.rq_cached if self.rq_cached is not None else (
                 self.cached_pages, self.cached_pages * PAGE_SIZE + self.cached_tokens),
             "sam": self.sam,
+            "loop_detector": self.loop_detector,
             "forced_ids": None if self.forced_ids is None else self.forced_ids[:, self.forced_index:],
             "filters_suspended": self.filters_suspended,
         }
@@ -1514,27 +1592,47 @@ class Job:
         self.backfilled = False
         self.admission_held = False
 
-        # No explicit limit: whatever the cache can still hold beyond the prompt, less the default
-        # requeue budget's headroom below so that budget still fits the cache exactly
+        # The cache bounds the response: past the prompt, every generated token and the drafter's
+        # speculative window (written past the budget by a verification pass) have to fit. That is
+        # the limit when none is given, and the cap on one that is, so a chunked job that writes
+        # its way to the end of the cache ends with max_new_tokens instead of asserting at the
+        # requeue that finds no pages left (the cap holds for the requeued rounds too, whose prompt
+        # is the sequence so far). A prompt with no room at all is held to a single token: it fails
+        # the page check below, which is the message the caller expects for that, unless that one
+        # token still fits, and then the job ends after it rather than asking for a requeue
+        room = self.generator.max_total_tokens - max(len(s.input_ids) for s in self.sequences) \
+               - 1 - self.generator.max_draft_tokens
         if self.max_new_tokens is None:
-            self.max_new_tokens = max(1, self.generator.max_total_tokens - len(self.sequences[0].input_ids)
-                                      - 1 - self.generator.max_draft_tokens)
+            self.max_new_tokens = max(1, room)
+        else:
+            self.max_new_tokens = min(self.max_new_tokens, max(1, room))
 
         # Align max_rq_tokens to page boundary or recurrent checkpoint
         if self.max_rq_tokens is not None:
-            if len(self.sequences) == 1:
-                boundary = self.generator.recurrent_checkpoint_interval \
-                    if self.generator.recurrent_cache is not None else PAGE_SIZE
-                x = len(self.sequences[0].input_ids)
-                y = (x - 1 + self.max_rq_tokens + boundary - 1) // boundary * boundary
-                self.max_rq_tokens = y - x
             # The requeue lands exactly on the aligned boundary, so a recurrent checkpoint stashed there
             # resumes the next segment with nothing to replay. A speculative window writes K/V past that
             # point, so drafting jobs reserve the window beyond the budget rather than requeueing early
             # (early by the window misses the boundary and replays up to a checkpoint interval; early by
             # a page shortens every segment by a page and requeues up to twice as often)
-            self.rq_margin = 0
-            self.rq_headroom = self.generator.max_draft_tokens
+            # MTP keeps the last two tokens of a prompt out of the page cache (max_cached_pages below), so an MTP job
+            # requeues one token past the boundary: the next segment then finds the boundary page cached and resumes
+            # from the checkpoint there, instead of replaying the whole interval before it
+            mtp_lag = 1 if self.generator.mtp_draft else 0
+            self.rq_margin = -mtp_lag
+            self.rq_headroom = self.generator.max_draft_tokens + mtp_lag
+            if len(self.sequences) == 1:
+                boundary = self.generator.recurrent_checkpoint_interval \
+                    if self.generator.recurrent_cache is not None else PAGE_SIZE
+                x = len(self.sequences[0].input_ids)
+                # A requeued MTP job's prompt ends one token past the boundary it stopped at, and its budget counts
+                # from that boundary (from the token itself, aligning up would add a whole interval to the segment)
+                y = (x - 1 - mtp_lag + self.max_rq_tokens + boundary - 1) // boundary * boundary
+                # The final segment: a budget aligned to the end of the cache leaves no room for what is
+                # reserved past it (rq_headroom), and no requeue can follow it anyway, so it is cut to what
+                # the cache holds rather than refused (issue: a 61k-token prompt in a 64k cache with a
+                # 31-token draft window could not be enqueued at all)
+                y = min(y, self.generator.max_total_tokens - self.rq_headroom)
+                self.max_rq_tokens = max(1, y - x)
         else:
             # Default budget: the whole response plus one speculative window past the limit
             self.max_rq_tokens = self.max_new_tokens + 1 + self.generator.max_draft_tokens
@@ -1630,7 +1728,7 @@ class Job:
         return pages
 
 
-    def prefill(self, results: list):
+    def prefill(self, results: list, chunk_size: int | None = None):
         """
         Run prompt prefill chunks for already allocated cache pages.
 
@@ -1638,9 +1736,12 @@ class Job:
         sequence's kv_position through the prompt, skipping any prefix whose K/V pages were already cached, running
         model forward passes for uncached chunks, updating page hashes as pages become complete, and stashing
         recurrent checkpoints when applicable. It emits progress events but does not sample new completion tokens.
+
+        chunk_size, when given, bounds the forward pass of this call below the generator's max_chunk_size (prompt
+        ingestion alongside generating jobs). The cached-page skip still covers the full max_chunk_size window.
         """
 
-        step = self._prefill_co(results)
+        step = self._prefill_co(results, chunk_size = chunk_size)
         try:
             run = next(step)
             while True:
@@ -1650,7 +1751,7 @@ class Job:
             pass
 
 
-    def _prefill_co(self, results: list, at: int | None = None):
+    def _prefill_co(self, results: list, at: int | None = None, chunk_size: int | None = None):
         """
         prefill() as a coroutine that stops at each chunk's forward passes: it yields a function
         that runs them (the target model over the chunk, then the draft model's cache update) and
@@ -1670,6 +1771,8 @@ class Job:
         returns what after(state) needs for the head's own update. None otherwise.
         Resume with a results list to have the progress event go there instead (the iterate()
         call that collects a chunk is not the one that started it).
+
+        chunk_size: prefill()'s (upstream: a smaller chunk for prompt ingestion beside generating jobs).
 
         at: plan the chunk that starts at this position, while the chunk that ends there is
         still under way (its coroutine not resumed yet), whose run has to be marked `followed`
@@ -1728,6 +1831,11 @@ class Job:
                     prefill_end = local_idx * PAGE_SIZE
                     break
 
+            # A reduced chunk bounds the forward pass only, after the cached pages were skipped over the full
+            # window above, so a job resuming a cached prompt still walks it at the usual rate
+            if chunk_size is not None:
+                prefill_end = min(prefill_end, (prefill_start + chunk_size) // PAGE_SIZE * PAGE_SIZE)
+
             if prefill_end <= prefill_start:
                 continue
 
@@ -1759,6 +1867,8 @@ class Job:
                     best_match = min(best_match, prefill_ids.shape[-1] - 1)
 
                 if best_match_page and best_match > 1:
+                    # The page may be another job's, with its chunk still in flight
+                    self.pipeline_flush()
                     page = seq.allocated_pages[p0]
                     for c in [self.generator.cache] if not self.generator.draft_model else \
                             [self.generator.cache, self.generator.draft_cache]:
@@ -1833,6 +1943,8 @@ class Job:
                 from ..cache.recurrent_capture import RecurrentCapture
                 capture = RecurrentCapture(prefill_end - prefill_start, prefill_end)
                 capture_end = True
+                # (the next chunk may be planned before this one's record stashes it: _interval_due)
+                self.planned_checkpoint_pos = prefill_end
 
             # Inference
             if prefill_end > prefill_start:
@@ -1876,11 +1988,21 @@ class Job:
                         ids, self.embeddings, ids.shape[-1]
                     )
 
+                gen = self.generator
+                dm = gen.draft_model
+                # MTP needs the target's post-final-norm state for every prompt token. Normal prefill stops at the
+                # last cache-writing layer, before final norm. (A drafter fed the last decoder layer's output takes
+                # the regular prefill, which runs through that layer; one that shares the target's cache but
+                # reads its final state does not)
+                # Any other drafter that reads the final norm's output needs the same
+                reads_norm = dm is not None and "export_state_norm_keys" in dm.draft_verifier_params
+                to_output = reads_norm or gen.mtp_draft and (dm is None or not dm.caps.get("draft_uses_target_cache"))
+
                 def chunk_params():
                     params = {
                         "attn_mode": "flash_attn",
                         "block_table": seq.block_index_tensor,
-                        "cache": self.generator.cache,
+                        "cache": gen.cache,
                         "cache_seqlens": torch.tensor([prefill_start], dtype = torch.int32),
                         "recurrent_states": [self.recurrent_state.target] if self.recurrent_state is not None and
                                             self.recurrent_state.target is not None else None,
@@ -1888,59 +2010,34 @@ class Job:
                         "inv_freq": self.alt_rope_freqs,
                         "mm_span_prefix": mm_span_prefix,
                     }
-                    if self.generator.draft_model:
-                        params.update(self.generator.draft_model.draft_verifier_params)
-                    if self.generator.mtp_draft:
-                        # MTP needs the target's post-final-norm state for every prompt token.
-                        # Normal prefill stops at the last cache-writing layer, before final norm.
+                    if gen.prev_ids:
+                        params["prev_ids"] = prev_ids([seq], [prefill_start], gen.prev_ids)
+                    if dm:
+                        params.update(dm.draft_verifier_params)
+                    if to_output:
                         params["last_tokens_only"] = 1
                     if capture is not None:
                         params["recurrent_capture"] = capture
                     return params
 
                 def draft_update(params):
-                    if self.generator.dflash_draft:
-                        self.generator.draft_model.update_kv_from_target(
-                            target_hidden = params.get("export_states"),
-                            cache = self.generator.draft_cache,
-                            params = {
-                                "block_table": seq.block_index_tensor,
-                                "cache_seqlens": params["cache_seqlens"],
-                                "recurrent_states": [self.recurrent_state.draft] if self.recurrent_state is not None
-                                                    and self.recurrent_state.draft is not None else None,
-                            }
-                        )
-                    elif self.generator.draft_model:
-                        if self.generator.mtp_draft:
-                            target_hidden = params.get("export_states")[-1]
-                            carry_hidden = seq.mtp_carry_hidden
-                            if carry_hidden is None:
-                                carry_hidden = torch.zeros_like(target_hidden[:, :1, :])
-                            shifted_hidden = torch.cat((carry_hidden, target_hidden[:, :-1, :]), dim = 1)
-                            seq.mtp_carry_hidden = target_hidden[:, -1:, :].clone()
-                            self.mtp_last_hidden = seq.mtp_carry_hidden
-                        else:
-                            shifted_hidden = None
-                        self.generator.draft_model.prefill(
-                            input_ids = prefill_ids,
-                            params = {
-                                "target_hidden": shifted_hidden,
-                                "attn_mode": "flash_attn",
-                                "block_table": seq.block_index_tensor,
-                                "cache": self.generator.draft_cache,
-                                "cache_seqlens": torch.tensor([prefill_start], dtype = torch.int32),
-                                "indexed_embeddings": self.embeddings if self.generator.mtp_draft else None,
-                                "recurrent_states": [self.recurrent_state.draft] if self.recurrent_state is not None
-                                                    and self.recurrent_state.draft is not None else None,
-                            }
-                        )
+                    # (upstream's update_draft_from_prefill: the draft side brought up to the chunk, its recurrent
+                    # side rewound to prefill_end as the record does for the target side)
+                    if dm:
+                        self.update_draft_from_prefill(seq, prefill_ids, prefill_start, prefill_end, params)
 
                 def run():
                     params = chunk_params()
-                    if self.generator.mtp_draft:
-                        self.generator.model.forward(input_ids = prefill_ids, params = params)
+                    # Upstream's prefill pipeline (Generator(pipelined_prefill)) issues the chunk itself and brings
+                    # the draft side up behind it. Never with the fork's prefill thread or pipeline, which issue the
+                    # chunk their own way (Generator.__init__ leaves upstream's off with either)
+                    if gen.pipeline is not None and len(self.sequences) == 1:
+                        gen.pipeline.prefill(prefill_ids, params, self, to_output, draft_update if dm else None)
+                        return
+                    if to_output:
+                        gen.model.forward(input_ids = prefill_ids, params = params)
                     else:
-                        self.generator.model.prefill(input_ids = prefill_ids, params = params)
+                        gen.model.prefill(input_ids = prefill_ids, params = params)
                     draft_update(params)
 
                 # The same passes in pieces, for a chunk that leaves the first card to the next
@@ -1951,7 +2048,7 @@ class Job:
                 # pieces decides when that card is free for it
                 def first(stop: int):
                     params = chunk_params()
-                    cursor = ForwardCursor(self.generator.model, prefill_ids, params)
+                    cursor = ForwardCursor(gen.model, prefill_ids, params)
                     cursor.run_to(stop)
                     cursor.hold()
                     return cursor, params
@@ -1971,7 +2068,8 @@ class Job:
                 run.checkpoint = recurrent_last_page
                 # (the checkpoint due where the chunk ends is copied by its passes: Generator._pipe_ahead)
                 run.checkpoint_in_pass = capture_end
-                run.halves = (first, rest, after) if self.generator.mtp_draft else None
+                # (a whole forward pass, as the MTP head's chunks are: the cursor runs every module)
+                run.halves = (first, rest, after) if gen.mtp_draft and to_output else None
                 # (set by whoever plans the next chunk before this one is recorded)
                 run.followed = False
                 # From here the passes may be issued, on this thread or another one, and a chunk whose
@@ -1989,9 +2087,11 @@ class Job:
                 # (not with the next chunk planned ahead of this record, Generator.prefill_pipeline:
                 # its passes may have advanced the state by now, and they are not something to
                 # take back; never the case with an atomic prefill, which is not planned ahead)
-                if self.recurrent_state is not None and self.recurrent_state.position > prefill_end \
-                        and not run.followed:
-                    self.recurrent_state.rewind_to(prefill_end)
+                # Only the target side has taken the chunk by now if it went through upstream's pipeline; the
+                # draft side does the same once it has (update_draft_from_prefill)
+                target_state = self.recurrent_state.target if self.recurrent_state is not None else None
+                if target_state is not None and target_state.position > prefill_end and not run.followed:
+                    target_state.rewind(target_state.position - prefill_end)
 
                 seq.kv_position = prefill_end
 
@@ -2032,9 +2132,10 @@ class Job:
                         self.stash_captured(self.generator.recurrent_cache, capture)
                     else:
                         self.maybe_stash_recurrent(self.generator.recurrent_cache, PAGE_SIZE)
-                elif capture_end:
+                elif capture_end and self.is_checkpoint_boundary():
                     # (what Generator.recurrent_checkpoint would stash after this record, which passes over a
-                    # job whose next chunk is under way by then)
+                    # job whose next chunk is under way by then; asked again now that the records before it
+                    # have moved the spacing's anchor)
                     self.stash_captured(self.generator.recurrent_cache, capture, interval = None)
 
 
@@ -2052,6 +2153,58 @@ class Job:
             results.append(r)
 
 
+    def update_draft_from_prefill(
+        self, seq, prefill_ids: torch.Tensor, prefill_start: int, prefill_end: int, params: dict
+    ):
+        """
+        Bring the draft model up to a prefill chunk of the target, from the finished chunk's params: the states it
+        exported go in as they are, or the draft model takes the chunk itself. Runs on the draft model's device when
+        the chunk went through the prefill pipeline, after the target's last device has finished issuing it.
+        prefill_ids may run past prefill_end (atomic multimodal prefill), in which case the draft side's recurrent
+        state is brought back to prefill_end afterwards, as prefill does for the target side.
+        """
+        if self.generator.dflash_draft:
+            self.generator.draft_model.update_kv_from_target(
+                target_hidden = params.get("export_states"),
+                cache = self.generator.draft_cache,
+                params = {
+                    "block_table": params["block_table"],
+                    "cache_seqlens": params["cache_seqlens"],
+                    "recurrent_states": [self.recurrent_state.draft] if self.recurrent_state is not None
+                                        and self.recurrent_state.draft is not None else None,
+                }
+            )
+        elif self.generator.draft_model:
+            if self.generator.mtp_draft:
+                target_hidden = params.get("export_states")[-1]
+                self.mtp_last_aux = [s[:, -1:].clone() for s in params["export_states"][:-1]]
+                carry_hidden = seq.mtp_carry_hidden
+                if carry_hidden is None:
+                    carry_hidden = torch.zeros_like(target_hidden[:, :1, :])
+                shifted_hidden = torch.cat((carry_hidden, target_hidden[:, :-1, :]), dim = 1)
+                seq.mtp_carry_hidden = target_hidden[:, -1:, :].clone()
+                self.mtp_last_hidden = seq.mtp_carry_hidden
+            else:
+                shifted_hidden = None
+            self.generator.draft_model.prefill(
+                input_ids = prefill_ids,
+                params = {
+                    "target_hidden": shifted_hidden,
+                    "attn_mode": "flash_attn",
+                    "block_table": params["block_table"],
+                    "cache": self.generator.draft_cache,
+                    "cache_seqlens": torch.tensor([prefill_start], dtype = torch.int32),
+                    "indexed_embeddings": self.embeddings if self.generator.mtp_draft else None,
+                    "recurrent_states": [self.recurrent_state.draft] if self.recurrent_state is not None
+                                        and self.recurrent_state.draft is not None else None,
+                }
+            )
+
+        draft_state = self.recurrent_state.draft if self.recurrent_state is not None else None
+        if draft_state is not None and draft_state.position > prefill_end:
+            draft_state.rewind(draft_state.position - prefill_end)
+
+
     def allocate_pages(self):
         """
         Claim cache pages for this job after it leaves the pending queue.
@@ -2060,6 +2213,8 @@ class Job:
         prompt-cache pages where possible and assigning fresh pages for uncached prompt or future generation. For
         recurrent models this also creates or restores the recurrent state corresponding to the cached prefix.
         """
+        # Evicting pages for this job and restoring its state read what chunks in flight may still be writing
+        self.pipeline_flush()
 
         # Pages matching any of the job's own prompt hashes must not be taken to serve this same allocation's
         # cache misses (e.g. when resuming a partially evicted sequence, the misses at the front must not
@@ -2104,7 +2259,11 @@ class Job:
                     )
                     if exact is not None:
                         er.resume(self, seq, exact)
-                    self.last_recurrent_checkpoint_pos = self.recurrent_state.position
+                    # (an exact resume's state is inside a page; the spacing of the checkpoints after it is
+                    # measured from the page boundary before it, as after the regular resume)
+                    self.last_recurrent_checkpoint_pos = cached_pages * PAGE_SIZE
+                    self.regular_checkpoint_pos = cached_pages * PAGE_SIZE
+                    self.planned_checkpoint_pos = None
                 # A checkpoint an earlier job left behind its answer (RecurrentCache.put(tail = True); the flag
                 # is in the stash read back from disk too), or the state it left at its end: in both cases the
                 # client sent the answer back as it was
@@ -2118,7 +2277,15 @@ class Job:
             self.non_sequential_pages += non_sequential_pages
 
 
+    def pipeline_flush(self):
+        pipeline = self.generator.pipeline if self.generator is not None else None
+        if pipeline is not None:
+            pipeline.flush()
+
+
     def deallocate_pages(self):
+        self.pipeline_flush()
+        self.drop_rolling_checkpoint()
         self.free_recurrent_state()
         for seq in self.sequences:
             if seq.allocated_pages is not None:
@@ -2161,25 +2328,60 @@ class Job:
         """
         Return whether the current sequence position should stash a recurrent checkpoint.
 
-        Checkpoints are measured from the end of the cached K/V prefix so restored pages and recurrent state stay in
-        sync. An explicit interval overrides the normal policy; otherwise prefill uses the coarser prompt-prefill
-        interval until it nears the generation boundary, where it switches to the normal recurrent checkpoint
-        interval.
+        Checkpoints sit on page boundaries, spaced at least the checkpoint interval apart: a position qualifies
+        once it is the interval or more past the previous checkpoint, or past the end of the cached K/V prefix
+        (which a restored state matches) while there is none. Positions are not required to fall on a fixed grid,
+        so prefill chunks may vary in size. An explicit interval overrides the normal policy; otherwise prefill
+        uses the coarser prompt-ingestion interval until it nears the generation boundary, where it switches to
+        the normal recurrent checkpoint interval.
 
         at: the same question for a position the prompt has yet to reach (Generator._pipe_ahead: a chunk is not
         planned past a position where a checkpoint is due before the chunk that ends there is recorded).
+
+        Fork (Generator.tail_checkpoint_interval): the checkpoint that follows a generating job is due at its
+        own positions too (is_tail_boundary), and the spacing of the regular ones is measured from the last
+        regular one (_interval_due), not from a tail one that has moved on since.
+        """
+        seq = self.sequences[0]
+        seq_pos = seq.kv_position if at is None else at
+        if seq_pos % PAGE_SIZE:
+            return False
+        if override_interval:
+            return seq_pos % override_interval == 0
+        if self._interval_due(seq_pos):
+            return True
+        # (the checkpoint that follows the answer: only where the regular interval is the generation one)
+        prompt_len = len(seq.sequence_ids) - 1
+        return seq_pos >= prompt_len - self.generator.max_chunk_size * 2 and self.is_tail_boundary(seq_pos)
+
+
+    def _interval_due(self, seq_pos: int) -> bool:
+        """
+        Upstream's spacing rule of is_checkpoint_boundary at a page boundary: the prompt-ingestion interval
+        until the prompt nears its end, the regular interval from there, each measured from the previous
+        checkpoint, or from the end of the cached K/V prefix while there is none. With the tail checkpoint
+        (fork) the previous checkpoint is the last regular one: a tail checkpoint moves on at every page, and
+        measured from it no regular checkpoint would ever be due again in a long answer
         """
         seq = self.sequences[0]
         prompt_len = len(seq.sequence_ids) - 1
-        seq_pos = seq.kv_position if at is None else at
-        if override_interval:
-            return seq_pos % override_interval == 0
-        elif seq_pos >= prompt_len - self.generator.max_chunk_size * 2:
-            if (seq_pos - self.cached_pages * PAGE_SIZE) % self.generator.recurrent_checkpoint_interval == 0:
-                return True
-            return self.is_tail_boundary(seq_pos)
+        if seq_pos >= prompt_len - self.generator.max_chunk_size * 2:
+            interval = self.generator.recurrent_checkpoint_interval
         else:
-            return (seq_pos - self.cached_pages * PAGE_SIZE) % self.generator.recurrent_checkpoint_interval_pp == 0
+            interval = self.generator.recurrent_checkpoint_interval_pp
+        if getattr(self.generator, "tail_checkpoint_interval", 0) or self.tail_checkpoint_key is not None:
+            anchor = self.regular_checkpoint_pos
+        else:
+            anchor = self.last_recurrent_checkpoint_pos
+        if anchor is None:
+            anchor = self.cached_pages * PAGE_SIZE
+        # A chunk planned ahead (Generator._pipe_ahead) is asked before the record of the chunk before it, which
+        # stashes the checkpoint that chunk copies at its end (planned_checkpoint_pos): measured from there, as
+        # the same chunk planned after that record would be
+        planned = self.planned_checkpoint_pos
+        if planned is not None and planned < seq_pos:
+            anchor = max(anchor, planned)
+        return seq_pos - anchor >= interval
 
 
     def is_tail_boundary(self, at = None):
@@ -2233,7 +2435,8 @@ class Job:
             if getattr(self.generator, "tail_checkpoint_interval", 0) or getattr(self, "tail_checkpoint_key", None):
                 self._stash_with_tail(cache, page.phash, interval)
             else:
-                cache.put(page.phash, self.recurrent_state)
+                cache.put(page.phash, self.recurrent_state, owner = self)
+                self.regular_checkpoint_pos = seq.kv_position
 
             # Prevent setting the same checkpoint twice in a row if prefill ends on the first page of a chunk
             self.last_recurrent_checkpoint_pos = seq.kv_position
@@ -2248,6 +2451,7 @@ class Job:
         """
         rs = self.recurrent_state
         return bool(getattr(self.generator, "recurrent_checkpoint_in_pass", False)) and \
+            getattr(self.generator, "pipeline", None) is None and \
             len(self.sequences) == 1 and not self.embeddings and \
             rs is not None and rs.target is not None and rs.draft is None
 
@@ -2285,15 +2489,16 @@ class Job:
         assert page.kv_position == PAGE_SIZE
         self.last_recurrent_checkpoint_pos = pos
         if getattr(gen, "tail_checkpoint_interval", 0) or getattr(self, "tail_checkpoint_key", None):
-            self._stash_with_tail(cache, page.phash, interval, state = state)
+            self._stash_with_tail(cache, page.phash, interval, state = state, pos = pos)
         else:
-            cache.put(page.phash, state)
+            cache.put(page.phash, state, owner = self)
+            self.regular_checkpoint_pos = pos
         stats["captured"] += 1
         if interval is None:
             stats["at_end"] = stats.get("at_end", 0) + 1
 
 
-    def _stash_with_tail(self, cache, key, interval, state = None):
+    def _stash_with_tail(self, cache, key, interval, state = None, pos = None):
         """
         maybe_stash_recurrent with the checkpoint that follows a generating job (Generator.tail_checkpoint_interval,
         or a tail checkpoint still outstanding after the switch went off). The checkpoint at this page is such a
@@ -2309,7 +2514,8 @@ class Job:
         of only when this job created it.
 
         state: what to stash, the job's recurrent state by default (a captured state for the prompt's last page,
-        stash_captured)
+        stash_captured); pos: its position, the sequence's by default. A regular checkpoint moves the anchor of the
+        spacing rule (regular_checkpoint_pos, _interval_due), a tail one does not
         """
         seq = self.sequences[0]
         gen = self.generator
@@ -2318,8 +2524,9 @@ class Job:
         stats = getattr(gen, "tail_stats", None)
         if stats is None:
             stats = {"stashes": 0, "replaced": 0, "t_stash": 0.0}
-        tail = interval is None and self.is_tail_boundary() and \
-            (seq.kv_position - self.cached_pages * PAGE_SIZE) % gen.recurrent_checkpoint_interval != 0
+        if pos is None:
+            pos = seq.kv_position
+        tail = interval is None and self.is_tail_boundary(pos) and not self._interval_due(pos)
 
         give_up = tail and self.resumed_from_tail
         # (this job's own tail checkpoint at this very page: a replay after a banned-string rewind can come
@@ -2336,20 +2543,110 @@ class Job:
         if tail:
             if fresh:
                 t0 = time.perf_counter()
-                cache.put(key, state, tail = True)
+                cache.put(key, state, tail = True, owner = self)
                 stats["t_stash"] += time.perf_counter() - t0
                 # (not stored at all when larger than the whole budget)
                 if key in cache:
                     self.tail_checkpoint_key = key
                     stats["stashes"] += 1
             elif key in cache:
-                cache.put(key, state)
+                cache.put(key, state, owner = self)
         else:
-            cache.put(key, state)
+            cache.put(key, state, owner = self)
+            self.regular_checkpoint_pos = pos
             # The prompt's last page (the pass prefill makes for it): the checkpoint a tail one may take the
             # place of
             if fresh and interval is not None and self.new_tokens <= 0 and key in cache:
                 self.prompt_tail_key = key
+
+
+    def rolls_checkpoint(self) -> bool:
+        """
+        Whether this job keeps a rolling checkpoint. The last page boundary of a job's output isn't known until
+        the job ends, and a state that advances destructively can't go back to it then, so such a state is copied
+        at every page, over the previous copy. States that roll back in place don't need this (stash_by_rollback).
+        """
+        state = self.recurrent_state
+        return (
+            self.generator.rolling_checkpoint and state is not None and not state.stash_by_rollback
+            and state.checkpoint_size <= self.generator.recurrent_cache.max_size
+        )
+
+
+    def is_stash_boundary(self) -> bool:
+        """Whether draft acceptance has to stop at the current position, for the state to settle where it is stashed"""
+        return self.is_checkpoint_boundary() or \
+            (self.sequences[0].kv_position % PAGE_SIZE == 0 and self.rolls_checkpoint())
+
+
+    def update_rolling_checkpoint(self):
+        """
+        Move the rolling checkpoint up to the current page boundary. It stays outside the recurrent cache until the
+        job ends, so a long generation evicts nothing, and its buffers are recycled through the stash pool, so
+        no page boundary reaches the allocator. A regular checkpoint at this position supersedes it.
+        """
+        pos = self.sequences[0].kv_position
+        if pos == 0 or pos % PAGE_SIZE or not self.is_prefill_done() or not self.rolls_checkpoint():
+            return
+        if self.rolling_stash is not None and self.rolling_stash["position"] == pos:
+            return
+        self.drop_rolling_checkpoint()
+        if self.last_recurrent_checkpoint_pos != pos:
+            self.pipeline_flush()
+            self.rolling_stash = self.recurrent_state.stash()
+
+
+    def drop_rolling_checkpoint(self):
+        if self.rolling_stash is not None:
+            self.generator.recurrent_cache.recycle(self.rolling_stash)
+            self.rolling_stash = None
+
+
+    def page_anchor(self, position: int) -> bytes | None:
+        """Hash a checkpoint at this page boundary is findable under, or None if the page has no content hash
+        yet (tokens held by a banned string match)"""
+        page = self.sequences[0].allocated_pages[position // PAGE_SIZE - 1]
+        return page.phash if page.kv_position == PAGE_SIZE and is_content_hash(page.phash) else None
+
+
+    def commit_recurrent_checkpoint(self):
+        """
+        Leave a checkpoint at the last page boundary of a job that is ending, so that a follow-up prompt extending
+        its output replays less than a page of it: the state itself if it is there or can roll back to it, else
+        the rolling checkpoint. The state may be anything from that point on; it is released right after this.
+
+        A job cancelled during prefill leaves one too, where the prefill stopped, if the state is on a page
+        boundary there (prefill chunks are page multiples, so it normally is). Otherwise a retry of the same prompt
+        (a client that timed out and resends it) could only resume from the last prefill interval checkpoint, up
+        to recurrent_checkpoint_interval_pp tokens back, although the K/V pages up to the stop are still cached.
+        """
+        if not self.generator.rolling_checkpoint:
+            return
+        self.pipeline_flush()
+        cache = self.generator.recurrent_cache
+        state = self.recurrent_state
+        boundary = self.sequences[0].kv_position // PAGE_SIZE * PAGE_SIZE
+
+        def past_last(position):
+            return position > (self.last_recurrent_checkpoint_pos or 0)
+
+        if state is not None and past_last(boundary):
+            at_boundary = state.settled_at(boundary)
+            if at_boundary or (self.is_prefill_done() and state.stash_by_rollback and state.can_stash_at(boundary)):
+                key = self.page_anchor(boundary)
+                if key is not None:
+                    if not at_boundary:
+                        state.rewind_to(boundary)
+                    cache.put(key, state, owner = self)
+                    self.last_recurrent_checkpoint_pos = boundary
+
+        rolling, self.rolling_stash = self.rolling_stash, None
+        if rolling is not None:
+            key = self.page_anchor(rolling["position"]) if past_last(rolling["position"]) else None
+            if key is not None:
+                cache.adopt(key, rolling)
+            else:
+                cache.recycle(rolling)
 
 
     def find_recurrent_stash(self, target_pos: int):
@@ -2357,6 +2654,8 @@ class Job:
         Return the most recent page-aligned recurrent state stash at or before target_pos, refreshing its LRU
         position in the recurrent cache, or None if no eligible stash remains.
         """
+        if self.rolling_stash is not None and self.rolling_stash["position"] <= target_pos:
+            return self.rolling_stash
         seq = self.sequences[0]
         rc = self.generator.recurrent_cache
         for pi in range(target_pos // PAGE_SIZE - 1, -1, -1):

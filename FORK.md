@@ -99,6 +99,109 @@ with production's flags, which turn every switch of this branch on), without the
 1.6.3 before it. Every measure below was made on 1.5.4 or 1.6.2, and where a section says a
 feature has not yet run on this base, that is about its measures and checks.
 
+## The move to 1.6.9 (2026-12-04, branch `flash-next-1.6.9`; not yet run on the cards)
+
+`git merge v1.6.9` into `master` (upstream v1.6.3 plus the fork): the 260 upstream commits
+between the two tags, merged rather than picked, since 1.6.9 rewrites much of what the fork
+changes. 15 files conflicted; the native code came out exactly upstream's 1.6.9 (the paired CPU
+expert kernels of `cpu-pair-kernel` are upstream's own commits from 1.6.6 on), so this branch
+runs on turboderp's published **1.6.9** wheel (cu132, torch 2.11, cp312). An extension built
+here from 1.6.3 plus the paired kernels and left at the checkout's root shadows the wheel
+(`import exllamav3_ext`) and stops the load at the CPU expert worker (1.6.9's Python calls
+another ABI: `exl3_moe_cpu_make_layer` takes `act_limit2`): remove it before the first boot.
+With every switch off the branch behaves as upstream v1.6.9, but for the fixes below that have no
+switch.
+
+What upstream 1.6.4-1.6.9 brought that the fork's switches meet, and how they were put together:
+
+- **Upstream's prefill pipeline** (`PrefillPipeline`, `Generator(pipelined_prefill = True)` by
+  default; one host thread per card, inert with CPU experts) is turned off by the constructor
+  whenever the fork's prefill thread or two-card pipeline is asked for: both issue the same chunks
+  their own way. If the fork's thread then turns out unavailable, the boot says that neither runs.
+  The recurrent checkpoint in pass is refused with upstream's pipeline on (it records a chunk
+  before its later cards have run it, so their copies are not there yet).
+- **Upstream's rolling checkpoint** (`rolling_checkpoint = True` by default: a checkpoint kept
+  behind the answer outside the cache, committed when the job ends) is the tail checkpoint's job
+  done another way: the constructor turns it off when the tail checkpoint is on. Its commit
+  (`Job.commit_recurrent_checkpoint`, also called by `cancel()`) then does nothing, as before the
+  merge. With the tail off it runs, and a job cancelled with a chunk stopped half way through the
+  two cards (`_pipe_drop`) drops its rolling checkpoint instead of committing a state whose
+  first-card layers are a chunk ahead of its position.
+- **The checkpoint spacing**: 1.6.9 measures the interval from the last checkpoint taken
+  (`is_checkpoint_boundary`: `position - anchor >= interval`) instead of the fixed grid from the
+  cached prefix. Kept, with three additions (`Job._interval_due`): with the tail checkpoint the
+  anchor is the last *regular* checkpoint (`regular_checkpoint_pos`; a tail checkpoint moves on
+  at every page, and measured from it no regular one would ever be due in a long answer); a chunk
+  planned ahead of its predecessor's record (`_pipe_ahead`) measures from the checkpoint that
+  predecessor copies in its pass (`planned_checkpoint_pos`), and the record asks again before
+  stashing (without this every in-pass interval checkpoint came with a second one a chunk later:
+  7 checkpoints instead of 4 for a 100k prompt); an exact resume anchors at the page boundary
+  before its state, as the regular resume does. Positions due for both stash a regular checkpoint.
+- **The requeue** (b7818454): an MTP job is now requeued one token past the boundary its pages
+  reach, and the next segment resumes there from the tail checkpoint at the boundary (on 1.6.3 the
+  segment re-read about 4.9k tokens: 791 requeues in production 1 Nov - 3 Dec). The requeue stash
+  of the release loop does nothing for such a job.
+- **Upstream's cross-job page copy** (933d91dd: a generated page completes another job's prompt
+  page held under the same hash) is not taken when that page is written in part (an exact
+  resume's partial page: the QSA raw-key ring of a whole page holds positions its owner does not
+  read next) or when a chunk of its job may be writing it on the prefill thread or the pipeline
+  (upstream's `pipeline_flush` waits for its own pipeline only): the generated page then keeps
+  its own hash (`Job._keeps_page_apart`).
+- **The decode step**: upstream's staging (`ext.generator_stage_decode` into a pinned arena keyed
+  by shape, uploaded once per card into `params["dev_cache"]`) runs in the fork's step coroutine;
+  the arenas and upstream's verify staging buffer are per lane for staggered decode
+  (`_new_lane`). Verification: the windows `mtp_batched_verify` samples at once come first,
+  upstream's batched pass over the other jobs after, and the extra wait is skipped when every
+  job's window was sampled at once. The MTP draft loop keeps the fork's per-step readback when the
+  window policy or the batched update is on, upstream's device-resident drafts otherwise; the
+  window policy chooses within upstream's row ceiling (`draft_max_rows`), and stays off for block
+  drafters; the batched update is turned off for drafters that draft in blocks or read the
+  target's cache.
+- **The host fast path and upstream's folded residual** (a2a84c79, 264e9a2a: a GatedResidual
+  site defers its update into the next site's mix, in decode at 1-2 rows and in prefill above 8):
+  the fast path's `apply_` and `_mix_fast` stand aside for those row counts and whenever an update
+  is pending, so the switch on and off issue the same extension calls again.
+- **The checkpoint in pass**: PLE layers declare the capture only with a conv window, and the
+  1x1 decode fast path is not taken with a capture.
+- **Upstream's decode-size view caches** (`HyperConnection.ws_cache`, `GatedResidual._ws_cache`,
+  `_xw_cache`: the views of a workspace kept per site between calls) carry the lane in their key,
+  as `g_tensor_cache` does: without it a pass on the prefill thread's lane of 32 rows or fewer would
+  take lane 0's buffers (none does today: a chunk beside a decode has at least 33 tokens).
+- Smaller: the routing buffers' key carries the logits dtype (fp32 routing picks its path from
+  it); the draft window's copy back to the host on upstream's device-resident path is counted in
+  `readback_stats`; the exact resume's caches skip a drafter without a cache of its own; `ForwardCursor.hold`
+  lands a pending residual update before keeping the streams; the two-card pipeline is refused
+  for a drafter that takes the prefill path; `draft_sample_pinned` exists from the constructor
+  (a staggered step entered before any verification raised `AttributeError`).
+
+Open, not changed here: the QSA ring's pooling kernel (`_qsa_pool_tail_block`) still sums a block
+sequentially while 1.6.9's full-plane kernel sums it as a tree, so the ring's "bit for bit with
+the full plane" holds no longer (practically nil on realistic values; only the exact check on
+the cards can tell), and the ring's kernel signatures lack 1.6.9's `:16` pointer hints; the
+fork's 8-row constants (`side_max_rows`, the window policy's `ROWS_MAX`, `ROW_COST = 0.35`) were
+measured on 1.6.3, whose fast decode paths stopped at 8 rows (1.6.9's go to 32, but for the
+hyperconnections' fused pair: `side_max_rows` stays the correctness bound); upstream's CPU worker
+naps longer after an idle stretch (10 ms after 2 s); `ForwardCursor` does not mirror 1.6.9's
+deferred residual of blocks without hyperconnections (not Flash-Next); upstream's own prefill
+pipeline records a chunk before its later stages have run it, which a failure there leaves
+under the prompt's hash (upstream's, off here).
+
+The exact check (`experiments/exact_check_child.py`) records a position when the generator takes it
+(`receive_sample`), not when its logits are sampled: 1.6.9 samples a window's positions ahead and
+drops those past the first rejected draft, which counted as positions otherwise. The decode MoE
+bench passes 1.6.9's new kernel arguments (`act_limit2`, `order`).
+
+Tests, on the development machine without a GPU (2026-12-04): the fork's own
+(`python -m pytest --noconftest tests/test_*.py`, `EXL3_TEST_DISK_DIR` on btrfs) 761 passed, 28
+skipped (CUDA and Triton only), after the toys and stubs were brought to 1.6.9's interfaces
+(`tests/ext_standins.py`: Python versions of the extension functions the generator now calls) and
+the expectations 1.6.9 changed by design (readbacks per step, the requeue one token past the
+boundary, `reqs_past_ids`) were updated; two regression tests were added (a cancel with a chunk
+half way through the two cards leaves no checkpoint; a decode beside a prompt chunk stays within
+the side rows). Upstream's own tests were not compared with stock 1.6.9 here.
+The server's suite (`exllamav3-openai-server`, harness built from this branch) passes in both
+modes. Nothing of this branch has run on the cards yet: the exact check and production are owed.
+
 ## What differs from upstream
 
 ### No CI workflows

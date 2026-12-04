@@ -128,6 +128,13 @@ def load_world(tag: str, fastpath: bool):
         stub("modules.module", Module = Module)
         stub("modules.rmsnorm", RMSNorm = RMSNorm)
         stub("tokenizer.mm_embedding", FIRST_MM_EMBEDDING_INDEX = 1000000000)
+        # (1.6.9: the hyperconnections module imports the attention functions' shared-memory planner)
+        stub("modules.attention_fn")
+
+        class NoFittingConfig(Exception):
+            pass
+
+        stub("modules.attention_fn.smem", NoFittingConfig = NoFittingConfig)
         w = types.SimpleNamespace(
             tag = tag,
             fastpath = fastpath,
@@ -196,6 +203,7 @@ class Recorder:
         self.events = {}             # thread name -> [event]
         self.anon = {}               # thread name -> {storage data_ptr: ordinal}
         self._anon_count = {}
+        self.quiet = threading.local()   # set while an operation is left out of the record
 
     def mode(self):
         return _RecordingMode(self)
@@ -237,6 +245,12 @@ class Recorder:
             self.events.setdefault(th, []).append(ev)
 
     def ext(self, name, args, kwargs):
+        if name == "gr_mix":
+            # 1.6.9's binding takes y_prev and post_prev, None by default (the decode fold): the plain
+            # path passes them always, the fast path leaves them out; the same call
+            args = list(args)
+            while len(args) > GR_MIX_ARGS and args[-1] is None:
+                args.pop()
         self._add(("ext", name, tuple(self.describe(a) for a in args),
                    tuple(sorted((k, self.describe(v)) for k, v in kwargs.items()))))
 
@@ -279,9 +293,35 @@ class _RecordingMode(TorchDispatchMode):
     def __torch_dispatch__(self, func, types, args = (), kwargs = None):
         kwargs = kwargs or {}
         out = func(*args, **kwargs)
-        if not func.is_view:
+        if not func.is_view and not getattr(self.rec.quiet, "on", False):
             self.rec.op(func, args, kwargs, out)
         return out
+
+
+GR_MIX_ARGS = 9                  # gr_mix's arguments before 1.6.9's y_prev and post_prev
+FOLD_POST = "gr_mix_post_b"      # the plain mix's second post buffer (1.6.9)
+
+
+def _fold_buffer_quiet(world, rec):
+    """1.6.9's plain mix takes a second post workspace, for a mix that folds the previous site's
+    deferred apply (decode, R <= DECODE_FOLD_MAX_R) while that apply still reads the first; the fast
+    path hands every such mix to the plain one, so it makes the entry later or never. Its allocation
+    is left out of the record (it takes no name: the buffers made after it are named alike in both
+    worlds); its uses are recorded under its key, as any workspace's."""
+    cache = world.tensor.g_tensor_cache
+    plain = cache.get_bucketed
+
+    def get_bucketed(device, numel, dtype, x = ""):
+        if x != FOLD_POST:
+            return plain(device, numel, dtype, x)
+        rec.quiet.on = True
+        try:
+            return plain(device, numel, dtype, x)
+        finally:
+            rec.quiet.on = False
+
+    cache.get_bucketed = get_bucketed
+    return lambda: cache.__dict__.pop("get_bucketed", None)
 
 
 def record(world, scenario):
@@ -289,10 +329,12 @@ def record(world, scenario):
     rec = Recorder(world)
     world.ext.recorder = rec
     world.rec = rec
+    undo = _fold_buffer_quiet(world, rec)
     try:
         with rec.mode():
             scenario(world, rec)
     finally:
+        undo()
         world.ext.recorder = None
         world.rec = None
     return rec.events
@@ -814,14 +856,15 @@ def test_an_entry_made_again_by_another_thread():
     gtc = ON.tensor.g_tensor_cache
     model = ToyModel(ON)
     site = model.blocks[0][0]
-    x = torch.ones((1, 2, H, D))
+    # (three rows: one or two take the plain apply_, which defers into the next mix's fold)
+    x = torch.ones((1, 3, H, D))
     for _ in range(2):
         p, _, y = site.mix(x, {})
-    xw_key = ("gr_apply_xw", x.device, 2, H, D, 0)
+    xw_key = ("gr_apply_xw", x.device, 3, H, D, 0)
     site.apply_(x, y.float(), p, None, {})
     site.apply_(x, y.float(), p, None, {})
     xw_old = gtc.fast_views[xw_key][1]
-    for tag, n in (("gr_mix_mixed", 2 * D), ("gr_mix_post", 2 * H), ("gr_apply_xw", 2 * H * D)):
+    for tag, n in (("gr_mix_mixed", 3 * D), ("gr_mix_post", 3 * H), ("gr_apply_xw", 3 * H * D)):
         key = [k for k in gtc.cache if k.endswith("/" + tag)][0]
         old = gtc.cache[key][1]
         del gtc.cache[key]

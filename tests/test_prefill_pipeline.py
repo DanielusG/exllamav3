@@ -969,7 +969,8 @@ def _load_job():
     sys.modules[f"{pkg}.util"].profile_opt = lambda *a, **k: None
     sys.modules[f"{pkg}.tokenizer"].MMEmbedding = _Any
     stub("generator.pagetable", Sequence = _Any, tensor_hash_checksum = lambda ids, prev: b"",
-         content_hash_checksum = lambda ids, prev: b"", random_hash = lambda: b"")
+         content_hash_checksum = lambda ids, prev: b"", random_hash = lambda: b"",
+         is_content_hash = lambda h: h[:8] != bytes(8), prev_ids = lambda *a, **k: None)
     stub("generator.filter", Filter = _Any)
     stub("generator.loop_detect", LoopDetector = _Any)
     stub("generator.sampler", Sampler = _Any, DefaultSampler = _Any)
@@ -1000,6 +1001,17 @@ class State:
     def rewind_to(self, position):
         self.rewinds.append((self.position, position))
         self.position = position
+
+    # 1.6.9: the record's rewind goes to the target side of the pair (Generator.new_recurrent_state's
+    # PairedState), by a number of positions; no draft side here
+    @property
+    def target(self):
+        return self
+
+    draft = None
+
+    def rewind(self, n):
+        self.rewind_to(self.position - n)
 
 
 class Ids:
@@ -1032,6 +1044,8 @@ def real_job(prompt: int, chunk: int, interval: int, cached_pages: int = 0):
         model = types.SimpleNamespace(caps = {}),
         cache = None, draft_cache = None, draft_model = None,
         mtp_draft = False, dflash_draft = False,
+        # (upstream 1.6.9's: no pipeline of its own, no rolling checkpoint)
+        pipeline = None, rolling_checkpoint = False, prev_ids = 0,
     )
     job = JOB.Job.__new__(JOB.Job)
     job.generator = gen
@@ -1051,6 +1065,11 @@ def real_job(prompt: int, chunk: int, interval: int, cached_pages: int = 0):
     job.new_tokens = 0
     job.recurrent_state = State(job, cached_pages * PAGE)
     job.last_recurrent_checkpoint_pos = cached_pages * PAGE if cached_pages else None
+    job.regular_checkpoint_pos = job.last_recurrent_checkpoint_pos
+    job.planned_checkpoint_pos = None
+    job.rolling_stash = None
+    job.tail_checkpoint_key = None
+    job.prompt_tail_key = None
     job.embeddings = []
     job.time_first_prefill = None
     job.alt_rope_freqs = None

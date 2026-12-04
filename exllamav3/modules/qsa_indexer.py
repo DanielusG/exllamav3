@@ -56,6 +56,7 @@ class QSAIndexer(Module):
         out_dtype: torch.dtype | None = None,
         qbits_key: str = "bits",
         submodules: dict | None = None,
+        select_hq_bits: int = 2
     ):
         super().__init__(config = config, key = key, qmap = None)
         assert kv_heads == 1, "QSAIndexer assumes a single raw key head"
@@ -84,6 +85,7 @@ class QSAIndexer(Module):
             qmap = qmap + ".input" if qmap is not None else None,
             out_dtype = torch.half,
             qbits_key = qbits_key,
+            select_hq_bits = select_hq_bits,
         ))
         self.q_layernorm = _sub("q_layernorm", lambda: RMSNorm(config, f"{key}.q_layernorm", rms_norm_eps, constant_bias = 1.0))
         self.k_layernorm = _sub("k_layernorm", lambda: RMSNorm(config, f"{key}.k_layernorm", rms_norm_eps, constant_bias = 1.0))
@@ -125,6 +127,13 @@ class QSAIndexer(Module):
     @override
     def optimizer_targets(self):
         return self.index_qk_proj.optimizer_targets()
+
+    @override
+    def unload(self):
+        super().unload()
+        # The selection weights are created lazily and owned by the indexer rather than g_tensor_cache, so
+        # release them with the module (layer streaming would otherwise keep one per unloaded layer)
+        self._sel_w = None
 
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
@@ -244,12 +253,17 @@ class QSAIndexer(Module):
     # comes from the host-side cache lengths: no per-layer H2D copy, no sync, and none of the
     # arange/where/cat elementwise chains of the torch references kept below for the tests
 
+    # Selection scores stay fp32 through the top-k, as the reference computes them: the scores
+    # around the block_topk-th are closer together than fp16 resolves, and rounding them turns
+    # the boundary into index-ordered ties
+    SCORE_DTYPE = torch.float
+
     # Rows per launch (also the expand kernel's fixed SEQ constexpr) and pools per score tile.
-    # Selection scores are computed tile by tile into a fixed SEL_SLAB x SEL_TILE fp16 slab
-    # (16 MiB, sharing the DSA indexer's backing) with a running top-k candidate set, so the
-    # workspace never scales with the context (a single rows x T buffer would be 128 MiB per
-    # slab at 256K). The slab stays wide: the scorer's pooled-key reuse is per row slab, so
-    # narrower slabs cost more than the extra top-k passes save
+    # Selection scores are computed tile by tile into a fixed SEL_SLAB x SEL_TILE slab with a
+    # running top-k candidate set, so the workspace never scales with the context (a single
+    # rows x T buffer would grow with every slab of a long prompt). The slab stays wide: the
+    # scorer's pooled-key reuse is per row slab, so narrower slabs cost more than the extra
+    # top-k passes save
     SEL_SLAB = 1024
     SEL_TILE = int(os.environ.get("EXL3_QSA_SCORE_TILE", 8192))
     # Row count up to which the plane-update workspaces come from g_tensor_cache (decode-class
@@ -273,12 +287,13 @@ class QSAIndexer(Module):
             w = self._sel_w = torch.ones((self.SEL_SLAB, self.n_heads), dtype = torch.half, device = device)
         return w[:rows]
 
-    def _select_rows(self, q_rows, pool_flat, pos0, T, out_rows, block_table = None, epp = 0):
+    def _select_rows(self, q_rows, pool_flat, pos0, T, out_rows, block_table = None, epp = 0, expand = True):
         """
         One sequence's selection for consecutive query rows starting at absolute position pos0:
         q_rows (R, H, dk) roped, pool_flat (rows, dk) pooled keys (contiguous, or the paged plane
-        with block_table/epp), T visible complete pools for the last row. Writes out_rows
-        (R, K_pad) int32: selected pools expanded to tokens plus each row's tail, -1 padded.
+        with block_table/epp), T visible complete pools for the last row. When expand=True, writes
+        out_rows (R, K_pad) int32 (selected pools expanded to tokens plus each row's tail, -1 padded);
+        when expand=False, writes selected pool ids directly into out_rows (R, kp) int32.
 
         Scores are computed per SEL_TILE pools into a fixed slab. Beyond one tile the per-tile
         top-k candidates are merged under dsa_topk's own total order (score desc, index asc), so
@@ -300,7 +315,7 @@ class QSAIndexer(Module):
         # Fixed score-row stride for every tile: it is a constexpr of the scoring kernel, so a
         # stride that followed the visible length recompiled it at every new 128-pool boundary
         s_stride = -(-t_tile // 128) * 128
-        s_backing = g_tensor_cache.get(dev, (self.SEL_SLAB * s_stride,), torch.half, "dsa_stile")
+        s_backing = g_tensor_cache.get(dev, (self.SEL_SLAB * s_stride,), self.SCORE_DTYPE, "dsa_stile")
 
         def tile_scores(q_slab, rows, t0, t1):
             # Tile [t0, t1) of the pooled plane scored as if it started at pool 0: the row-0
@@ -322,8 +337,11 @@ class QSAIndexer(Module):
             r1 = min(r0 + self.SEL_SLAB, R)
             rows = r1 - r0
             T_slab = min(T, (pos0 + r1) // cr)
-            pool_idx = g_tensor_cache.get_bucketed(dev, rows * kp, torch.int32, "qsa_sel_pool") \
-                .view(rows, kp)
+            if expand:
+                pool_idx = g_tensor_cache.get_bucketed(dev, rows * kp, torch.int32, "qsa_sel_pool") \
+                    .view(rows, kp)
+            else:
+                pool_idx = out_rows[r0 : r1]
             q_slab = q_rows[r0 : r1]
             if T_slab <= 0:
                 pool_idx.fill_(-1)
@@ -337,7 +355,7 @@ class QSAIndexer(Module):
                 # with scores -- into slot 0 of the other workspace for the next tile. Workspaces
                 # are fixed-size per call, so the allocator reuses them across chunks
                 ws = [(torch.empty((rows, 2, kp), dtype = torch.int32, device = dev),
-                       torch.empty((rows, 2, kp), dtype = torch.half, device = dev),
+                       torch.empty((rows, 2, kp), dtype = self.SCORE_DTYPE, device = dev),
                        torch.zeros((rows, 2), dtype = torch.int32, device = dev)) for _ in range(2)]
                 cur = 0
                 tiles = list(range(0, T_slab, t_tile))
@@ -353,12 +371,13 @@ class QSAIndexer(Module):
                         ext.dsa_topk_merge_tiles(
                             w_idx, w_scr, w_cnt, n_idx[:, 0], n_scr[:, 0], n_cnt[:, 0], k_sel)
                         cur ^= 1
-            with torch.cuda.device(dev):
-                _dsa_pool_expand_kernel[(rows, triton.cdiv(k_pad, 256))](
-                    pool_idx, out_rows[r0 : r1], pos0 + r0,
-                    P = cr, SEL = self.block_topk, K_pad = k_pad, KP_pool = kp, TAIL = 1,
-                    SEQ = self.SEL_SLAB, MULTIROW = 0, BLOCK = 256,
-                )
+            if expand:
+                with torch.cuda.device(dev):
+                    _dsa_pool_expand_kernel[(rows, triton.cdiv(k_pad, 256))](
+                        pool_idx, out_rows[r0 : r1], pos0 + r0,
+                        P = cr, SEL = self.block_topk, K_pad = k_pad, KP_pool = kp, TAIL = 1,
+                        SEQ = self.SEL_SLAB, MULTIROW = 0, BLOCK = 256,
+                    )
 
     def select_indices(
         self,
@@ -431,8 +450,25 @@ class QSAIndexer(Module):
         a materialized (bsz, seq, seq) mask (whose SDPA fallback also expands K/V per q head).
         q (bsz, seq, qh, hd) roped, k/v (bsz, seq, kvh, hd); returns (bsz, seq, qh, hd) fp16.
         """
-        from .attention_fn.qsa_triton import qsa_sparse_attend_rows
+        from .attention_fn.qsa_triton import qsa_sparse_attend_rows, qsa_sparse_attend_union, qsa_union_eligible
+        from .attention_fn.smem import NoFittingConfig
         bsz, seq = q.shape[:2]
+        if qsa_union_eligible(seq, 0, attn.num_q_heads, attn.num_kv_heads, attn.head_dim, self.compress_ratio):
+            try:
+                kp = -(-self.block_topk // 32) * 32
+                pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
+                o = torch.empty((bsz, seq, attn.num_q_heads, attn.head_dim), dtype = torch.half, device = q.device)
+                pooled_c = pooled.contiguous()
+                nb = pooled_c.shape[1]
+                for b in range(bsz):
+                    self._select_rows(q_idx[b].contiguous(), pooled_c[b], 0, nb, pool_idx, expand = False)
+                    qsa_sparse_attend_union(
+                        q[b].contiguous(), k[b].contiguous(), v[b].contiguous(),
+                        pool_idx, 0, self.block_topk, self.compress_ratio, attn.sm_scale, out = o[b],
+                    )
+                return o
+            except NoFittingConfig:
+                pass
         indices = self.select_indices(q_idx, pooled, past_len = 0, batch_stride = seq)
         o = qsa_sparse_attend_rows(
             q.reshape(bsz * seq, attn.num_q_heads, attn.head_dim).contiguous(),
@@ -755,13 +791,45 @@ class QSAIndexer(Module):
         q: (bsz, seq, num_q_heads, head_dim) roped; q_idx: roped indexer queries from
         update_planes. Returns (bsz, seq, num_q_heads, head_dim) fp16.
         """
-        from .attention_fn.qsa_triton import qsa_sparse_attend_rows
+        from .attention_fn.qsa_triton import qsa_sparse_attend_rows, qsa_sparse_attend_union, qsa_union_eligible
+        from .attention_fn.smem import NoFittingConfig
         from ..cache.quant import CacheLayer_quant
         bsz, seq = q.shape[:2]
+        is_quant = isinstance(layer, CacheLayer_quant)
+        if not is_quant:
+            page_size = layer.k.shape[1]
+            cr = self.compress_ratio
+            if all(qsa_union_eligible(seq, int(cache_seqlens_cpu[b]), attn.num_q_heads,
+                                      attn.num_kv_heads, attn.head_dim, cr, page_size)
+                   for b in range(bsz)):
+                try:
+                    kp = -(-self.block_topk // 32) * 32
+                    pool_idx = torch.empty((seq, kp), dtype = torch.int32, device = q.device)
+                    o = torch.empty((bsz, seq, attn.num_q_heads, attn.head_dim), dtype = torch.half, device = q.device)
+                    k_flat = layer.k.view(-1, attn.num_kv_heads, attn.head_dim)
+                    v_flat = layer.v.view(-1, attn.num_kv_heads, attn.head_dim)
+                    pool_flat = layer.pooled.view(-1, self.head_dim)
+                    epp = layer.pooled.shape[1]
+                    bt = block_table.int()
+                    for b in range(bsz):
+                        pos0 = int(cache_seqlens_cpu[b])
+                        bt_b = bt[b].contiguous()
+                        self._select_rows(
+                            q_idx[b].contiguous(), pool_flat, pos0, (pos0 + seq) // cr,
+                            pool_idx, block_table = bt_b, epp = epp, expand = False,
+                        )
+                        qsa_sparse_attend_union(
+                            q[b].contiguous(), k_flat, v_flat, pool_idx, pos0,
+                            self.block_topk, cr, attn.sm_scale,
+                            block_table = bt_b, page_size = page_size, out = o[b],
+                        )
+                    return o
+                except NoFittingConfig:
+                    pass
         indices = self.select_indices_paged(layer, q_idx, block_table, cache_seqlens_cpu)
         bt_rows = block_table.int().unsqueeze(1).expand(bsz, seq, -1) \
             .reshape(bsz * seq, -1).contiguous()
-        if isinstance(layer, CacheLayer_quant):
+        if is_quant:
             # Packed pages, dequantized online by the gather kernel
             qk, sk, qv, sv, kb, vb = layer.get_qkv()
             k_arg, v_arg, qc, page_size = qk, qv, (sk, sv, kb, vb), qk.shape[1]

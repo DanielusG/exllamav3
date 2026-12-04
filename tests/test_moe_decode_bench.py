@@ -163,8 +163,9 @@ class FakeExt:
 
     def exl3_moe_coop(self, *args):
         self._count("exl3_moe_coop", args)
+        # (1.6.9: act_limit2 after act_limit, the softcap activation's up lane; unused by SiLU)
         (x, sel, rw, min_e, max_e, Hi, gt, gs, gv, ut, us, uv, dt, ds, dv, gb, ub, db, Kg, Ku, Kd, mcg, mul1,
-         act, limit, gated, had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out, sh_out, sh_w) = args
+         act, limit, limit2, gated, had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out, sh_out, sh_w) = args
         # exl3_moe_coop (front end), exl3_moe_coop_prepare, exl3_moe_coop_run
         _check(x.dtype == torch.half and sel.dtype == torch.long and rw.dtype == torch.half, "dtypes")
         _check(sel.is_contiguous() and rw.is_contiguous() and sel.shape == rw.shape and sel.dim() == 2
@@ -216,8 +217,10 @@ class FakeExt:
     def exl3_moe(self, *args):
         self._count("exl3_moe", args)
         (hidden, out, expert_count, token_sorted, weight_sorted, tg, tu, tig, tiu, act, Kg, Ku, Kd,
-         gt, gs, gv, ut, us, uv, dt, ds, dv, gmcg, gmul1, umcg, umul1, dmcg, dmul1, limit, num_active,
-         scratch, fused_base, lo, hi, m_tile) = args
+         gt, gs, gv, ut, us, uv, dt, ds, dv, gmcg, gmul1, umcg, umul1, dmcg, dmul1, limit, limit2, num_active,
+         scratch, fused_base, lo, hi, m_tile, order) = args
+        # (1.6.9: act_limit2, and the order the groups draw the experts in, which changes no result)
+        _check(order is None or (order.dtype == torch.int and order.dim() == 1 and order.numel() == num_active), "order")
         _check(hidden.dtype == torch.half and hidden.dim() == 2 and out.dtype == torch.float and out.shape == hidden.shape, "hidden/out")
         _check(expert_count.dtype == torch.long and expert_count.dim() == 1, "expert_count")
         _check(token_sorted.dtype == torch.long and token_sorted.shape == weight_sorted.shape, "sorted")
@@ -297,8 +300,9 @@ class FakeExt:
 
 def test_the_fake_takes_the_declared_signatures():
     # The parser reads the real declarations, and the checker refuses what pybind would refuse
-    assert len(cpp_params("exl3_moe_coop")) == 36
-    assert len(cpp_params("exl3_moe")) == 35
+    # (1.6.9: act_limit2 for Inkling2's softcapped swiglu in both, and the routed launch's order in exl3_moe)
+    assert len(cpp_params("exl3_moe_coop")) == 37
+    assert len(cpp_params("exl3_moe")) == 37
     assert len(cpp_params("exl3_moe_gather")) == 8
     assert cpp_params("exl3_moe_max_concurrency") == [("int", "device")]
     assert [k for k, _ in cpp_params("had_r_128")] == ["tensor", "tensor", "optional", "optional", "float"]

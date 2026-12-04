@@ -21,6 +21,7 @@ own, with the rest of the package stubbed.
 
 import importlib.util
 import os
+import random
 import sys
 import threading
 import types
@@ -87,7 +88,19 @@ def _load_stubbed():
     stub("tokenizer.tokenizer", Tokenizer = _Any)
     stub("tokenizer.mm_embedding", set_content_digests = lambda on: None)
     stub("util.memory", malloc_trim = lambda: None)
-    stub("generator.pagetable", PageTable = _Any, is_content_hash = lambda h: h[:8] != bytes(8))
+    stub("generator.pagetable", PageTable = _Any, is_content_hash = lambda h: h[:8] != bytes(8),
+         prev_ids = lambda *a, **k: None)
+    # What the generator imports since 1.6.9: upstream's prefill pipeline (never planned here), the CPU
+    # expert worker's hot polling and promote tick, its device copies and the staging of a decode step
+    stub("model.prefill_pipeline", PrefillPipeline = types.SimpleNamespace(plan = lambda *a, **k: None))
+    stub("model.moe_cpu_host", set_moe_cpu_hot = lambda *a, **k: None)
+    stub("modules.block_sparse_mlp_cpu", promote_tick = lambda *a, **k: None)
+    stub("modules.hyperconnections", hc_flush = lambda params: params.pop("hc_pending", None))
+    stub("util.device_copy", to_device = lambda t, d, *a, **k: t)
+    import ext_standins
+    stub("ext", exllamav3_ext = types.SimpleNamespace(
+        generator_stage_decode = ext_standins.generator_stage_decode,
+        cuda_memcpy_async = ext_standins.cuda_memcpy_async))
     stub("generator.cpu_cache", CPUPageCache = _Any)
     stub("generator.disk_cache", DiskPageCache = _Any)
     stub("generator.job", Job = _Any)
@@ -118,6 +131,11 @@ class _Cuda:
 
     def synchronize(self, *a, **k):
         pass
+
+    def current_stream(self, *a, **k):
+        # (1.6.9's _sync_verify_pass waits on the current stream: a synchronize of whatever stands for
+        # torch.cuda in the generator module when it is made, as a test that counts them replaces it)
+        return types.SimpleNamespace(synchronize = lambda: GEN.torch.cuda.synchronize())
 
     def __getattr__(self, name):
         return getattr(self._real, name)
@@ -414,6 +432,11 @@ class ToyIds:
     def torch(self):
         return torch.tensor([self.ids], dtype = torch.long)
 
+    @property
+    def tensor(self):
+        # (SeqTensor.tensor: what the decode step's staging reads the next input token from)
+        return torch.tensor([self.ids], dtype = torch.long)
+
     def append(self, t):
         self.ids.append(int(t.item()))
 
@@ -477,6 +500,15 @@ class ToyJob:
         self.head_threads = []
         self.requeues = 0
         self.released = 0
+        # What 1.6.9's decode step reads of a job (batched readback of the sampled tokens, the MTP head's
+        # aux inputs, the sparse head)
+        self.checkpoint = None
+        self.forced_ids = None
+        self.min_new_tokens = 0
+        self.sampler = types.SimpleNamespace(reqs_past_ids = False)
+        self.rng = random.Random(0)
+        self.mtp_last_aux = []
+        self.sparse_head_seeded = False
         self._reset(self.prompt)
 
     def _reset(self, ids):
@@ -532,7 +564,20 @@ class ToyJob:
             assert all(v == pos for v in at.values()), f"{self.name}: checkpoint at {pos} on a state at {at}"
         self.checkpoints.append(pos)
 
-    def prefill(self, results):
+    def commit_recurrent_checkpoint(self):
+        # (upstream's rolling checkpoint, off in these generators)
+        pass
+
+    def update_rolling_checkpoint(self):
+        pass
+
+    def drop_rolling_checkpoint(self):
+        pass
+
+    def is_stash_boundary(self):
+        return self.is_checkpoint_boundary()
+
+    def prefill(self, results, chunk_size = None):
         # As Job.prefill: the coroutine, with each chunk's passes run here
         step = self._prefill_co(results)
         try:
@@ -543,7 +588,7 @@ class ToyJob:
         except StopIteration:
             pass
 
-    def _prefill_co(self, results, at = None):
+    def _prefill_co(self, results, at = None, chunk_size = None):
         assert not self.mid_pass, f"{self.name}: prefill called during its pass"
         if at is None:
             assert not self.chunk_planned, f"{self.name}: a chunk planned before the last one was recorded"
@@ -826,6 +871,22 @@ def make_generator(draft = True, stagger = False, num_draft_tokens = 1, max_batc
     g._pipe_stop = None
     g._pipe_head_first = False
     g.on_queue_drained = g.pagetable.defrag
+    # Upstream 1.6.9's: no pipeline of its own, no rolling checkpoint, staging arenas made at the first
+    # step, its inline prefill pacing off (whole chunks, no cooldown)
+    g.pipeline = None
+    g._upstream_pipeline_off = False
+    g.rolling_checkpoint = False
+    g.prev_ids = 0
+    g.stage_arenas = {}
+    g.stage_devices = []
+    g.draft_sample_pinned = None
+    g.draft_max_rows = 0
+    g._draft_window_last = None
+    g.max_chunk_size = 1 << 20
+    g.shared_chunk_size = 1 << 20
+    g.prefill_cooldown = 0
+    g.prefill_cooldown_left = 0
+    g.prefill_rotation = 0
     return g
 
 
@@ -864,12 +925,16 @@ def run(names, stagger, draft = True, num_draft_tokens = 1, lengths = None, scri
         for r in g.iterate():
             if r["stage"] == "streaming":
                 seen.setdefault(r["job"].name, []).append(r["token"])
+            # (a job the generator released with an error, rule of 1.5.0's reap_failed_job, would leave the
+            # runs compared with each other equal and empty)
+            assert r["stage"] != "error", f"{r['job'].name}: {r['error']!r}"
         n += 1
         assert n < 20000, "the generator does not finish"
     assert g._flight is None
     for name, job in jobs.items():
         if not job.cancelled:
             assert seen.get(name, []) == job.out, f"{name}: results differ from what the job sampled"
+            assert job.out, f"{name}: no token generated"
     return {name: job.out for name, job in jobs.items()}, g, jobs
 
 

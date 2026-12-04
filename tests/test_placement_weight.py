@@ -101,6 +101,10 @@ class Host:
         self.calls.append(("prefill", sel_cpu.clone()))
         return torch.zeros(y.shape[0], 1)
 
+    def promo_drain(self):
+        # (1.6.9: the unload waits for the promotions the host has under way; none here)
+        pass
+
 
 class Layer(MOD.BlockSparseMLP_CPU):
     """A split layer as far as the placement goes: map, histograms, the submit's host, and a sweep
@@ -112,6 +116,7 @@ class Layer(MOD.BlockSparseMLP_CPU):
         self._cpu_init_state()
         self.cpu_split_first = FIRST
         self.cpu_layer_idx = 0
+        self.cpu_component = "text"                             # (1.6.9: the component the split belongs to)
         self.device = None
         self.cpu_host = host or Host()
         with torch.inference_mode():                            # as at load (cpu_post_load)
@@ -501,7 +506,16 @@ def test_promote_on_miss_ignores_the_weight(monkeypatch):
     # _split_hist, as upstream
     monkeypatch.setenv("EXL3_MOE_HIST_PREFILL_WEIGHT", "0")
     steps = []
-    monkeypatch.setattr(MOD, "_split_promote_step", lambda ip, reg, rows: steps.append(rows))
+
+    class Step:
+        # 1.6.9: a promote step is the landing at the first module's submit (_split_promote_land), then the
+        # decide over the pass's rows once the pass is queued (promote_tick, handed decide_rows)
+        def __setattr__(self, name, value):
+            if name == "decide_rows":
+                steps.append(value)
+
+    monkeypatch.setattr(MOD, "promote_tick", lambda ip: None)
+    monkeypatch.setattr(MOD, "_split_promote_land", lambda ip, reg: Step())
     (a, b), ip = layers(2)
     a._split_spares = b._split_spares = 2
     submit(a, ROWS, 6, 6)

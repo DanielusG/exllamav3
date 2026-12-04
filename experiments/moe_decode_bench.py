@@ -522,7 +522,7 @@ class Bench:
             *sh["tabs"]["g"], *sh["tabs"]["u"], *sh["tabs"]["d"],
             None, None, None,
             float(sh["K_gu"]), float(sh["K_gu"]), float(sh["K_d"]), self._sh_mcg(), self._sh_mul1(),
-            MOE_ACT_SILU, 0.0, True,
+            MOE_ACT_SILU, 0.0, 0.0, True,     # act, act_limit, act_limit2 (1.6.9), gated
             self.s_had_g, self.s_had_u, self.s_gu_g, self.s_gu_u, self.s_act, self.s_dout, self.s_ctr, self.s_out,
             None, None,
         )
@@ -548,7 +548,7 @@ class Bench:
             *ly["tabs"]["g"], *ly["tabs"]["u"], *ly["tabs"]["d"],
             None, None, None,
             float(s["K_gu"]), float(s["K_gu"]), float(s["K_d"]), self.mcg, self.mul1,
-            MOE_ACT_SILU, 0.0, True,
+            MOE_ACT_SILU, 0.0, 0.0, True,     # act, act_limit, act_limit2 (1.6.9), gated
             self.c_had_g, self.c_had_u, self.c_gu_g, self.c_gu_u, self.c_act, self.c_dout, self.c_ctr, self.c_out,
             sh_out, sh_w,
         )
@@ -578,7 +578,7 @@ class Bench:
             MOE_ACT_SILU, float(s["K_gu"]), float(s["K_gu"]), float(s["K_d"]),
             *ly["tabs"]["g"], *ly["tabs"]["u"], *ly["tabs"]["d"],
             self.mcg, self.mul1, self.mcg, self.mul1, self.mcg, self.mul1,
-            0.0, -1, scratch, tables[0], 1, self.f_rows, 16,
+            0.0, 0.0, -1, scratch, tables[0], 1, self.f_rows, 16, None,   # act_limit, act_limit2, ..., order (1.6.9)
         )
         E = self.E
         self.ext.exl3_moe_gather(out, scratch, lay["local"], lay["inv_order"], tables[1, :E], tables[0, :E],

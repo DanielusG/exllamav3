@@ -2,6 +2,7 @@ from __future__ import annotations
 from typing_extensions import override
 import torch
 from ..util.tensor import to2
+from ..util.device_copy import to_device
 from ..model.config import Config
 from . import Module, RMSNorm, LayerNorm, Attention, GatedDeltaNet, GatedMLP, MLP, BlockSparseMLP, Linear
 from .hyperconnections import HyperConnection, hc_flush
@@ -57,10 +58,9 @@ class TransformerBlock(Module):
             assert attn_hc is not None and mlp_hc is not None, \
                 "hyperconnections require both attn_hc and mlp_hc"
             assert all(v is None for v in (
-                attn_post_norm, mlp_post_norm,
                 key_layer_scalar, key_attn_resid_scalar, key_mlp_resid_scalar,
             )), \
-                "hyperconnections cannot combine with residual scalars/post-norms"
+                "hyperconnections cannot combine with residual scalars"
 
         self.register_submodule(self.attn_hc)
         self.register_submodule(self.attn_norm)
@@ -148,27 +148,57 @@ class TransformerBlock(Module):
         out_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
 
+        # Layers whose output state a drafter reads: layer indexes (the first instance), or (layer, instance)
+        # pairs on models that run layers more than once
         export_state = params.get("export_state_layers")
-        export_state = export_state and self.layer_idx in export_state and params.get("layer_instance", 0) == 0
+        instance = params.get("layer_instance", 0)
+        export_state = export_state and (
+            (self.layer_idx in export_state and instance == 0) or (self.layer_idx, instance) in export_state
+        )
 
         y_resid = None  # pending attn output whose residual add is folded into the MLP input norm
+
+        # Previous block's MLP output whose residual add is folded into this block's input norm (forward_ls sets
+        # resid_defer when the next module is a TransformerBlock on the same device)
+        pending = params.pop("resid_pending", None)
+        fuse_in = (
+            pending is not None and self.attn is not None and not self.attn_hc and
+            isinstance(self.attn_norm, RMSNorm) and self.attn_norm.can_fuse_residual(x, pending)
+        )
+        if pending is not None and not fuse_in:
+            x += pending
 
         if self.attn:
             if self.attn_hc:
                 hc_post, hc_comb, y, normed = self.attn_hc.mix_norm(x, params, self.attn_norm)
-                y = y.half()
                 if self.attn_norm and not normed:
+                    # Normalize from the collapse's own precision (fp32 on the carry path, see
+                    # HyperConnection.mix_norm) rather than a half copy of it
                     y = self.attn_norm.forward(y, params, out_dtype = torch.half)
+                elif not isinstance(y, tuple):
+                    # (a tuple: one normed input per role, see AttnResidual.mix_norm)
+                    y = y.half()
+            elif fuse_in:
+                y = self.attn_norm.forward(pending, params, out_dtype = torch.half, residual_in = x)
             elif self.attn_norm:
                 y = self.attn_norm.forward(x, params, out_dtype = torch.half)
             else:
                 y = x.half()
-            y = self.attn.forward(y, params)
+            if self.attn.device != self.device:
+                # Attention pinned to the split's attention device (Model.load attn_device): its fp16
+                # input and output are what crosses, the residual streams stay here
+                y = self.attn.forward(self.attn.prepare_for_device(y, params), params)
+                y = to_device(y, self.device)
+            else:
+                y = self.attn.forward(y, params)
             if params.get("prefill") and not export_state:
                 return x
             if self.attn_resid_scalar is not None:
                 y *= self.attn_resid_scalar
             if self.attn_hc:
+                if self.attn_post_norm:
+                    # Sandwich norm: the sublayer output is normalized before it joins the streams
+                    y = self.attn_post_norm.forward(y, params, out_dtype = torch.float)
                 x = self.attn_hc.apply_(x, y, hc_post, hc_comb, params)
             elif self.attn_post_norm:
                 self.attn_post_norm.forward(y, params, residual = x)
@@ -180,9 +210,12 @@ class TransformerBlock(Module):
         if self.mlp:
             if self.mlp_hc:
                 hc_post, hc_comb, y, normed = self.mlp_hc.mix_norm(x, params, self.mlp_norm)
-                y = y.half()
                 if self.mlp_norm and not normed:
+                    # Normalize from the collapse's own precision (fp32 on the carry path, see
+                    # HyperConnection.mix_norm) rather than a half copy of it
                     y = self.mlp_norm.forward(y, params, out_dtype = torch.half)
+                else:
+                    y = y.half()
             else:
                 params["residual"] = x
                 if y_resid is not None:
@@ -195,19 +228,34 @@ class TransformerBlock(Module):
             if self.mlp_resid_scalar is not None:
                 y *= self.mlp_resid_scalar
             if self.mlp_hc:
+                if self.mlp_post_norm:
+                    y = self.mlp_post_norm.forward(y, params, out_dtype = torch.float)
                 x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params)
             elif self.mlp_post_norm:
                 self.mlp_post_norm.forward(y, params, residual = x)
+            elif (
+                params.get("resid_defer") and not export_state and self.layer_scalar_f is None and
+                (out_dtype or self.out_dtype) in (None, x.dtype)
+            ):
+                params["resid_pending"] = y
+                return x
             else:
                 x += y
 
         if export_state:
+            hc_flush(params)
             s = params.get("export_states")
             if not s:
                 s = params["export_states"] = []
             # With hyperconnections the residual is a stream stack; export the stream mean as
-            # the collapsed hidden state (streams start as broadcast copies of the embedding)
-            x_ = x.mean(dim = 2) if self.attn_hc else x
+            # the collapsed hidden state (streams start as broadcast copies of the embedding),
+            # unless the connection names the state itself
+            if not self.attn_hc:
+                x_ = x
+            elif hasattr(self.attn_hc, "export_state"):
+                x_ = self.attn_hc.export_state(x)
+            else:
+                x_ = x.mean(dim = 2)
             if x_.dtype == torch.half:
                 s.append(x_.clamp_(-65504.0, 65504.0))
             else:
@@ -216,6 +264,7 @@ class TransformerBlock(Module):
                 s.append(x_)
 
         if self.layer_scalar_f is not None:
+            hc_flush(params)
             x *= self.layer_scalar_f
 
         return to2(x, out_dtype, self.out_dtype)

@@ -51,13 +51,6 @@ def _load_real():
         sys.path.remove(REPO)
 
 
-def _count_match(a, b, n):
-    """exllamav3_ext.count_match_tensor: how many leading tokens of b match the first n of a"""
-    m = min(n, b.shape[-1])
-    eq = (a[0, :m] == b[0, :m]).tolist()
-    return eq.index(False) if False in eq else m
-
-
 def _load_stubbed():
     pkg = "exl3_revert_stub"
     src = os.path.join(REPO, "exllamav3")
@@ -86,7 +79,12 @@ def _load_stubbed():
     stub("")
     for p in ("model", "cache", "tokenizer", "util", "generator", "modules"):
         stub(p)
-    ext = types.SimpleNamespace(count_match_tensor = _count_match)
+    import ext_standins
+    ext = types.SimpleNamespace(
+        count_match_tensor = ext_standins.count_match_tensor,
+        generator_stage_decode = ext_standins.generator_stage_decode,
+        cuda_memcpy_async = ext_standins.cuda_memcpy_async,
+    )
     stub("ext", exllamav3_ext = ext)
     sys.modules[f"{pkg}.util"].cuda_sync_active = lambda: None
     sys.modules[f"{pkg}.util"].profile_opt = lambda *a, **k: None
@@ -102,6 +100,12 @@ def _load_stubbed():
     sys.modules[f"{pkg}.cache"].RecurrentCache = real("cache.recurrent").RecurrentCache
     stub("cache.cache", Cache = _Any)
     stub("model.model", Model = _Any)
+    # What the generator imports since 1.6.9: upstream's prefill pipeline (never planned here), the CPU
+    # expert worker's hot polling and promote tick; the cursor's flush of a deferred hyperconnection update
+    stub("model.prefill_pipeline", PrefillPipeline = types.SimpleNamespace(plan = lambda *a, **k: None))
+    stub("model.moe_cpu_host", set_moe_cpu_hot = lambda *a, **k: None)
+    stub("modules.block_sparse_mlp_cpu", promote_tick = lambda *a, **k: None)
+    stub("modules.hyperconnections", hc_flush = lambda params: params.pop("hc_pending", None))
     real("model.forward_cursor")
     # (the page table imports the extension by the package's own name; only for the import)
     added = []
@@ -328,9 +332,24 @@ def make_generator(n_pages = 3, max_chunk_size = 2048):
     g._pipe_head_first = False
     # Nobody decodes here: the draft and decode steps are left out, and so is the housekeeping of
     # a drained queue (defragmentation, the expert sweep)
-    g.iterate_draftmodel_mtp_gen = lambda results: None
+    g.iterate_draftmodel_mtp_gen = lambda results, window = None: None
     g.iterate_gen = lambda results, draft_tokens = None: None
     g.on_queue_drained = lambda: None
+    # Upstream 1.6.9's: no pipeline of its own, no rolling checkpoint, its inline prefill pacing off (whole
+    # chunks, no cooldown)
+    g.pipeline = None
+    g._upstream_pipeline_off = False
+    g.rolling_checkpoint = False
+    g.prev_ids = 0
+    g.stage_arenas = {}
+    g.stage_devices = []
+    g.draft_sample_pinned = None
+    g.draft_max_rows = 0
+    g._draft_window_last = None
+    g.shared_chunk_size = max_chunk_size
+    g.prefill_cooldown = 0
+    g.prefill_cooldown_left = 0
+    g.prefill_rotation = 0
     return g
 
 
@@ -369,7 +388,9 @@ def ingest(g, job):
     deadline = time.time() + 10
     while not (job in g.active_jobs and job.is_prefill_done()):
         assert time.time() < deadline, "the prompt is not ingested"
-        g.iterate()
+        for r in g.iterate():
+            # (a job the generator reaps with an error is released: say why, not just that it never got there)
+            assert r["stage"] != "error" or r["job"] is not job, f"the job failed: {r['error']!r}"
         time.sleep(0.0005)
 
 

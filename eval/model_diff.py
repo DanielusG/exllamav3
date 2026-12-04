@@ -153,10 +153,16 @@ def main(args):
         states_a[b] = model_a.prepare_inputs(states_a[b], params_a[b])
         states_b[b] = model_b.prepare_inputs(states_b[b], params_b[b])
 
-    # Inference
-    for idx, (module_a, module_b) in enumerate(zip(model_a.modules, model_b.modules)):
+    # Inference. The walk follows the models' forward order: a model with a layer map (repeated layers, or
+    # an architecture that loops over a range of layers) visits a module once per layer instance
+    assert [(i, n) for _, n, i in model_a.fwd_modules] == [(i, n) for _, n, i in model_b.fwd_modules], \
+        "Models A and B do not run the same sequence of modules"
+    num_steps = len(model_a.fwd_modules)
+    visits = [i for _, _, i in model_a.fwd_modules]
 
-        logits_layer = module_a == model_a.modules[-1]
+    for idx, ((module_a, instance, module_idx), (module_b, _, _)) in enumerate(zip(model_a.fwd_modules, model_b.fwd_modules)):
+
+        logits_layer = idx == num_steps - 1
 
         # Load modules
         config_a.stc.begin_deferred_load()
@@ -195,6 +201,7 @@ def main(args):
 
             params_a[b].update({"sim_kvq": sim_kvq})
             params_a[b]["dev_cache"] = None
+            params_a[b]["layer_instance"] = instance
             # Modules may hand back a view of a shared g_tensor_cache workspace (e.g. the
             # hyperconnection head's collapsed state): both models on one device would alias the
             # same buffer and later transients would overwrite it, so the harness keeps its own copy
@@ -203,12 +210,9 @@ def main(args):
 
             params_b[b].update({})
             params_b[b]["dev_cache"] = None
+            params_b[b]["layer_instance"] = instance
             state_b = module_b.prepare_for_device(state_b, params_b[b])
             state_b = module_b.forward(state_b, params_b[b]).clone()
-
-            # Optionally override model A state for first layers
-            if idx < args.keep_b:
-                state_a = state_b.clone()
 
             # Drop logits on last iteration
             if not logits_layer:
@@ -228,8 +232,16 @@ def main(args):
                 for j in range(rows):
                     # Hyperconnection models carry the residual as (seq, streams, hidden): compare
                     # the streams flattened to rows, the Frobenius norm needs 2D
-                    sa = state_a[j].reshape(-1, state_a.shape[-1]).to(float)
-                    sb = state_b[j].reshape(-1, state_b.shape[-1]).to(float)
+                    # The two models may run a module on different devices (a quantized embedding table
+                    # runs on the GPU, a plain one on the CPU)
+                    m_device = state_a.device if state_a.device == state_b.device else device
+                    sa = state_a[j].reshape(-1, state_a.shape[-1]).to(m_device, float)
+                    sb = state_b[j].reshape(-1, state_b.shape[-1]).to(m_device, float)
+                    # A stack of states may have slots nothing has written yet: rows that are zero in
+                    # both models carry no signal for the per-row measures
+                    live = (sa != 0).any(dim = -1) | (sb != 0).any(dim = -1)
+                    if not live.all():
+                        sa, sb = sa[live], sb[live]
                     cos_error_sum += cosine_error(sa, sb)
                     sqnr_sum += sqnr(sa, sb)
                     sa -= sb
@@ -286,13 +298,19 @@ def main(args):
                         cf = logits_b2[cf_a:cf_a + 256, :kl_vocab_size].float()
                         conf_b_toks.append((cf.max(dim = -1).values - cf.logsumexp(dim = -1)).exp().cpu())
 
+            # keep_b: the error above is this module's own, both models fed the same (B) input;
+            # from here on A continues from B's state
+            if idx < args.keep_b and not logits_layer:
+                states_a[b] = state_b.clone()
+
         # Print error
         if not logits_layer:
             rfn_error = rfn_error_sum / args.rows
             cos_error = cos_error_sum / args.rows
             sqnr_ = sqnr_sum / args.rows
+            label = module_a.key if visits.count(module_idx) == 1 else f"{module_a.key} [{instance}]"
             print(
-                f" -- {module_a.key:40}"
+                f" -- {label:40}"
                 f"   rfn_err: {rfn_error:.6f}"
                 f"   max_diff/norm: {max_diff:.6f}"
                 f"   sqnr: {sqnr_:9.6f}"
@@ -473,7 +491,7 @@ if __name__ == "__main__":
     parser.add_argument("-mb", "--model_b", type = str, help = "Model B", required = True)
     parser.add_argument("-r", "--rows", type = int, help = "Number of rows, default: 100", default = 100)
     parser.add_argument("-l", "--length", type = int, help = "Tokens per row, default: 2048", default = 2048)
-    parser.add_argument("-kb", "--keep_b", type = int, help = "Maintain B state for number of modules", default = 0)
+    parser.add_argument("-kb", "--keep_b", type = int, help = "Propagate B's state through the first N modules: each of them still reports its own A vs B error on the same input, isolating per-module error from accumulated drift", default = 0)
     parser.add_argument("-tkm", "--topk_max", type = int, default = 5, help = "Max top-K interval to test")
     parser.add_argument("-d", "--device", type = int, help = "CUDA device index", default = 0)
     parser.add_argument("-or", "--override", type = str, help = "Model A tensor override spec (YAML)", default = None)

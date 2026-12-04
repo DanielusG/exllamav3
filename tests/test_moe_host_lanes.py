@@ -291,8 +291,8 @@ def load():
     stub("")
     for p in ("model", "util", "modules"):
         stub(p)
-    # (imported by the streamed path, used by its batched tier only)
-    stub("modules.moe_batch_recon", plan_groups = None)
+    # (imported by the streamed path, used by its batched tier only; RECON_ROWS: the library's default)
+    stub("modules.moe_batch_recon", plan_groups = None, RECON_ROWS = 16384)
     stub("ext", exllamav3_ext = types.SimpleNamespace(
         exl3_moe_cpu_set_memops = lambda on: None, exl3_moe_cpu_core_order = lambda: ([], 0)))
     stub("util.device_copy", host_to_device = lambda t, device: t)

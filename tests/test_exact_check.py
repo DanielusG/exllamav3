@@ -1512,6 +1512,8 @@ def toy_env(steps = 5, slots = 4, num_draft_tokens = 1, window_jobs = False):
 
         def constrain_output_now(self, tokens):
             self.forced = tokens.reshape(-1).tolist()
+            # (as Job's: a job with tokens pending is not sampled ahead, Generator's batched readback)
+            self.forced_ids = tokens.reshape(1, -1)
 
         def receive_logits(self, logits):
             self.mid_pass = False
@@ -1857,7 +1859,10 @@ def test_the_library_still_has_what_the_child_reads():
     # without the slot scratch (why EXL3_MOE_STREAM_FUSED_T=0), graphs off only on request
     assert 'FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"' in _src("modules", "block_sparse_mlp.py")
     assert 'os.environ.get("EXL3_MOE_RECON_DET", os.environ.get("EXL3_MOE_FUSED_DET", "0"))' in _src("modules", "moe_batch_recon.py")
-    assert "float(spec[\"act_limit\"] or 0.0), n_act, None, None, lo, hi, mt" in host
+    # (1.6.9: act_limit2 before num_active and the processing order after m_tile; the slot scratch is the
+    # two None after n_act, output_scratch and fused_base)
+    assert "float(spec[\"act_limit\"] or 0.0), float(spec[\"act_limit2\"] or 0.0),\n" \
+           "                        n_act, None, None, lo, hi, mt, None\n" in host
     assert 'getenv("EXL3_GRAPHS")' in _src("exllamav3_ext", "graph.cu")
     # The sweep is reached through the module's global, from the drain and the overdue fallback:
     # a function-local import in the generator (read at every call), no import of it elsewhere

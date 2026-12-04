@@ -254,7 +254,8 @@ class ExactResume:
 
 def _caches(gen) -> list:
     """The caches a partial page's K/V lives in: the target's, and the draft model's (the MTP head's)"""
-    return [gen.cache] if not gen.draft_model else [gen.cache, gen.draft_cache]
+    # (a drafter that reads the target's cache has none of its own)
+    return [c for c in ([gen.cache] if not gen.draft_model else [gen.cache, gen.draft_cache]) if c is not None]
 
 
 def _is_content_hash(h: bytes | None) -> bool:

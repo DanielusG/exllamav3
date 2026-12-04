@@ -88,6 +88,12 @@ class Dev(torch.Tensor):
             return ret.as_subclass(torch.Tensor) if isinstance(ret, torch.Tensor) else ret
         return torch._tensor._convert(ret, cls)
 
+    @property
+    def is_cuda(self):
+        # On a card: 1.6.9's decode step stages such a sampled token in pinned memory with a copy that does
+        # not wait, read back with the whole batch at one synchronize
+        return True
+
 
 def dev(t):
     return t.as_subclass(Dev)
@@ -310,16 +316,14 @@ def readbacks_per_step(names, verify, num_draft_tokens = 1, stagger = False, **k
 @pytest.mark.parametrize("num_draft_tokens", [1, 2])
 @pytest.mark.parametrize("names", ["a", "abc"])
 def test_readbacks_per_step(names, num_draft_tokens):
-    """Serial: each draft step reads its drafts back twice (into the drafts and into the next
-    step's inputs), and every position sampled is a readback. With the windows sampled at once,
-    one readback for the step's sampling."""
-    n = len(names)
+    """1.6.9: the draft step keeps its drafts on the card and reads the window back in one copy at
+    its end (upstream's device-resident drafts; the fork's per-step readback only with the cost
+    window or the folded update), and the decode step samples every position of every job ahead
+    and reads them back at one synchronize (upstream's batched readback), as the windows sampled
+    at once do: two readbacks a step either way."""
     off, off_own = readbacks_per_step(names, verify = False, num_draft_tokens = num_draft_tokens)
     on, on_own = readbacks_per_step(names, verify = True, num_draft_tokens = num_draft_tokens)
-    draft = 2 * num_draft_tokens
-    # Serial: per job at least one position (the first), at most the whole window
-    assert draft + n <= off <= draft + n * (num_draft_tokens + 1)
-    assert on == pytest.approx(draft + 1)
+    assert off == pytest.approx(2) and on == pytest.approx(2)
     # The generator's own count agrees with the toy's
     assert off_own == pytest.approx(off) and on_own == pytest.approx(on)
 
@@ -327,9 +331,10 @@ def test_readbacks_per_step(names, num_draft_tokens):
 def test_readbacks_per_step_staggered():
     off, _ = readbacks_per_step("abcd", verify = False, stagger = True, min_jobs = 3)
     on, _ = readbacks_per_step("abcd", verify = True, stagger = True, min_jobs = 3)
-    # A group of two: draft 2, then 2-4 positions serially, 1 at once
-    assert 4 <= off <= 6
-    assert on == pytest.approx(3)
+    # A group of two: its drafts in one copy, then its sampling at one synchronize or at once (1.6.9,
+    # as test_readbacks_per_step)
+    assert off == pytest.approx(2)
+    assert on == pytest.approx(2)
 
 
 # --------------------------------------------------------------------------------------------
@@ -826,9 +831,10 @@ def test_which_stacks_sample_a_window_at_once():
     assert P.ComboSampler(temperature = 0.7, top_k = 20, top_p = 0.8, pres_p = 1.5).window_sampling
     assert P.ComboSampler(temperature = 1.0, top_k = 20, top_p = 0.95).window_sampling
     assert P.GreedySampler().window_sampling
-    # Pres. 0 is a no-op: no past IDs needed, although reqs_past_ids is set by the step
+    # Pres. 0 is a no-op: no past IDs needed (since 1.6.9, dc832daf, reqs_past_ids is read off the
+    # simplified stack, so the no-op no longer sets it either)
     s = P.ComboSampler(temperature = 1.0, top_k = 20, top_p = 0.95, pres_p = 0.0)
-    assert s.reqs_past_ids and not s.window_past_ids and s.fused_only
+    assert not s.reqs_past_ids and not s.window_past_ids and s.fused_only
     s = P.ComboSampler(temperature = 0.7, top_k = 20, top_p = 0.8, pres_p = 1.5)
     assert s.window_past_ids and [type(x) for x in s.window_head[0]] == [C.SS_PresFreqP]
     # Adaptive-P carries state from one sample to the next
@@ -968,8 +974,8 @@ class FoldJob(WinJob):
         for i in range(len(seq.allocated_pages)):
             self.model.pages[self.first_page + i] = (self, i)
 
-    def prefill(self, results):
-        super().prefill(results)
+    def prefill(self, results, chunk_size = None):
+        super().prefill(results, chunk_size)
         if self.is_prefill_done() and self.mtp_last_hidden is None:
             seq = self.sequences[0]
             q = seq.kv_position - 1
@@ -1115,18 +1121,16 @@ def test_readbacks_per_step_with_the_update_folded(names):
         g.mtp_update_stats = {"passes": 0, "rows": 0, "folds": 0, "fold_drafts": 0, "fold_misses": 0}
 
     real = TOY.ToyJob
-    for verify, expect in ((True, 2), (False, None)):
+    for verify in (True, False):
         TOY.ToyJob = FoldJob
         try:
             got, own = _readbacks_with(names, verify, fold_setup)
         finally:
             TOY.ToyJob = real
         assert got == pytest.approx(own)
-        if expect is not None:
-            assert got == pytest.approx(expect)
-        else:
-            # Serial sampling: 1 for the drafts, then one per position
-            assert 1 + len(names) <= got <= 1 + 2 * len(names)
+        # Without the windows sampled at once too (1.6.9): the step's positions are read back at one
+        # synchronize (upstream's batched readback), no longer one by one
+        assert got == pytest.approx(2)
 
 
 def _readbacks_with(names, verify, extra_setup):
@@ -1142,6 +1146,16 @@ def _readbacks_with(names, verify, extra_setup):
             return real_wait(device)
 
         g._host_wait = wait
+        cuda = GEN.torch.cuda
+
+        class Sync:
+            def __getattr__(self, name):
+                return getattr(cuda, name)
+
+            def synchronize(self, *a, **k):
+                Readbacks.n += 1
+
+        GEN.torch.cuda = Sync()
 
     def script(g, jobs, n, add):
         if len(jobs) == len(names) and all(1 <= j.new_tokens < 150 for j in jobs.values()):

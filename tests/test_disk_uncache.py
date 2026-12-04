@@ -153,6 +153,12 @@ def hygiene_calls(calls):
     return [n for n in calls.names() if n != "replace"]
 
 
+def file_calls(calls):
+    """The calls on the tier's page and state files: not the rename that publishes the directory's budget
+    declaration when the tier opens (budget.json, 1.6.9's _declare_budget)"""
+    return [e[0] for e in calls.log if not (e[0] == "replace" and e[2].endswith("budget.json"))]
+
+
 # --------------------------------------------------------------------------------------------
 #   Tests
 # --------------------------------------------------------------------------------------------
@@ -188,7 +194,7 @@ def test_with_the_switch_off_no_call_is_made(tmp_path, monkeypatch):
         assert torch.equal(slab, disk.cpu_tier.slabs[0])
         assert same_stash(disk.read_state(key(0)), stash)
         # Upstream's calls only: the two renames that publish the files
-        assert calls.names() == ["replace", "replace"]
+        assert file_calls(calls) == ["replace", "replace"]
         assert disk.uncache_stats == {"writes": 0, "reads": 0, "sync_s": 0.0, "errors": 0}
     finally:
         disk.close()
@@ -339,7 +345,7 @@ def test_without_posix_fadvise_nothing_is_done(tmp_path, monkeypatch, caplog):
         slab = torch.zeros(SLAB, dtype = torch.uint8)
         assert disk.read_page_into(key(0), slab) is not None and torch.equal(slab, disk.cpu_tier.slabs[0])
         assert same_stash(disk.read_state(key(0)), stash)
-        assert calls.names() == ["replace", "replace"]
+        assert file_calls(calls) == ["replace", "replace"]
         assert disk.uncache_stats == {"writes": 0, "reads": 0, "sync_s": 0.0, "errors": 0}
     finally:
         disk.close()

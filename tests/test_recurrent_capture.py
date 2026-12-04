@@ -22,6 +22,8 @@ format of a regular stash. The conversation's next turn resumes from it.
 import importlib.util
 import os
 import sys
+import threading
+import time
 import types
 
 import pytest
@@ -556,6 +558,9 @@ def test_only_a_plain_job_takes_its_checkpoint_in_the_pass():
     assert not JOB.Job.can_capture_recurrent(job(recurrent_state = types.SimpleNamespace(target = side, draft = side)))
     assert not JOB.Job.can_capture_recurrent(job(recurrent_state = None))
     assert not JOB.Job.can_capture_recurrent(job(generator = types.SimpleNamespace()))
+    # (1.6.9: nor with upstream's prefill pipeline, which records a chunk before its later cards ran it)
+    assert not JOB.Job.can_capture_recurrent(job(generator = types.SimpleNamespace(recurrent_checkpoint_in_pass = True,
+                                                                                    pipeline = object())))
 
 
 def test_the_generator_says_why_it_is_off():
@@ -572,6 +577,9 @@ def test_the_generator_says_why_it_is_off():
     assert "draft model" in g._capture_unavailable()
     g.draft_recurrent = False
     assert g._capture_unavailable() is None
+    g.pipeline = object()
+    assert "upstream's prefill pipeline" in g._capture_unavailable()
+    g.pipeline = None
 
     class Mamba(PR.Module):
         pass
@@ -589,3 +597,52 @@ def test_every_recurrent_module_of_the_production_models_copies_its_state():
     assert "class GatedDeltaNet(Module):\n\n    # Fork: copies its state" in src["gated_delta_net"]
     assert "class PLELayer(Module):\n\n    # Fork: copies its state" in src["ple"]
     assert "captures_recurrent_state" not in src["mamba2"]
+
+
+@pytest.mark.parametrize("rolling", [True, False])
+def test_a_job_cancelled_with_a_chunk_half_way_through_the_two_cards_leaves_no_checkpoint_of_it(
+        generators, monkeypatch, rolling):
+    """A cancel stops a chunk in flight on two cards after the half it is in (_pipe_drop): stopped after
+    the first card's half, the first card's recurrent layers are a chunk ahead of the state's position.
+    Upstream 1.6.9's cancel commits the job's rolling checkpoint (Job.commit_recurrent_checkpoint, its
+    rolling_checkpoint on when the tail checkpoint is off): that state must not become one"""
+    monkeypatch.setenv("EXL3_PREFILL_PIPELINE_HEAD", "second")
+    g = generators(capture = False, n_pages = 16, max_chunk_size = 2 * PAGE)
+    g.recurrent_checkpoint_interval = 32768
+    g.recurrent_checkpoint_interval_pp = 32768
+    g.rolling_checkpoint = rolling
+    PR.switch(g, "pipeline")
+    # Somebody generating beside the prompt, so its chunks go through the pipeline
+    gen_job = PR.Generating()
+    gen_job.maybe_stash_recurrent = lambda *a, **k: None
+    gen_job.update_rolling_checkpoint = lambda: None
+    g.active_jobs.append(gen_job)
+    job = PR.make_job(g, LONG)
+    go, reached = threading.Event(), threading.Event()
+
+    def hook(idx, x):
+        # The third chunk's first half waits on the first card
+        if idx == 0 and int(x[0, 0]) == LONG[2 * PAGE]:
+            reached.set()
+            assert go.wait(10)
+
+    g.model.hook = hook
+    deadline = time.time() + 10
+    while not (reached.is_set() and job.sequences[0].kv_position == 2 * PAGE):
+        assert time.time() < deadline, "the third chunk never reached the first card"
+        for r in g.iterate():
+            assert r["stage"] != "error", r["error"]
+        time.sleep(0.001)
+    assert job.recurrent_state.position == 2 * PAGE
+    assert any(p.job is job for p in g._pipe), "the chunk is not under way in the pipeline"
+    release = threading.Timer(0.05, go.set)
+    release.start()
+    g.cancel(job)
+    release.join()
+    g.model.hook = None
+    assert g._pipe == [] and job not in g.active_jobs
+    g.active_jobs.remove(gen_job)
+    # Nothing at the page boundary the job had reached: no checkpoint of a state a chunk ahead on one card
+    stashed = g.recurrent_cache.get(job.sequences[0].page_hashes[1])
+    if stashed is not None:
+        assert_holds(stashed, LONG[:2 * PAGE])

@@ -1,6 +1,7 @@
 from __future__ import annotations
 import torch
 from ..cache.recurrent_util import advance_recurrent_states
+from ..modules.hyperconnections import hc_flush
 
 """
 A layer-split forward pass issued in pieces.
@@ -110,7 +111,11 @@ class ForwardCursor:
             self.x = x
 
     def hold(self):
-        """Take ownership of the state before waiting between two modules."""
+        """Take ownership of the state before waiting between two modules. A residual update a
+        hyperconnection site deferred into the next one (params["hc_pending"]) lands first: it
+        writes the tensor this replaces. (None is deferred across a card boundary, where the
+        cursor waits; this keeps it so if that changes)"""
+        hc_flush(self.params)
         if torch.is_tensor(self.x):
             self.x = self.x.clone()
 

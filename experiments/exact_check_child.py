@@ -149,6 +149,14 @@ class Digester:
         sampled: host integers, so the MTP head's drafts can be compared position by position
         over a part of a run, not only as the job's totals.
 
+    A position is recorded when the generator takes it (Job.receive_sample, called once per
+    emitted position in every path), not when its logits are sampled: from 1.6.9 a step samples
+    every position of a job's window ahead (receive_logits W times, one synchronize for the
+    batch) and takes them up to the first rejected draft, so the entries of receive_logits are
+    queued and handed out in order by receive_sample, and those of positions never taken are
+    dropped at the job's next receive_logits after a take. A run that samples ahead then has the
+    same records, position for position, as one that samples serially.
+
     A speculative window sampled in one call (Generator.mtp_batched_verify: Job.sample_window,
     no receive_logits for its positions) is recorded the same way: every row of the window's
     logits is digested before the sampler sees them (the sampler masks the padding in place),
@@ -191,8 +199,19 @@ class Digester:
         def drafts():
             return (int(getattr(job, "accepted_draft_tokens", 0) or 0), int(getattr(job, "rejected_draft_tokens", 0) or 0))
 
+        # Entries of positions sampled through receive_logits and not yet taken, in order, and
+        # whether a position was taken since the last receive_logits (then what is queued was
+        # sampled ahead and never taken: dropped). Without receive_sample (a library before
+        # it) every receive_logits is a position taken, recorded at once
+        takes = getattr(job, "receive_sample", None) is not None
+        queued = []
+        taken = [False]
+
         def receive_logits(logits, *args, **kwargs):
             window.clear()
+            if taken[0]:
+                queued.clear()
+                taken[0] = False
             pre = None
             try:
                 pre = dig._pre(logits)
@@ -206,30 +225,37 @@ class Digester:
                     entry = dig._post(pre, out[0])
                 except Exception as e:
                     dig._error(e)
-            dig.pending.setdefault(name, []).append((entry, counters))
+            if takes:
+                queued.append(entry)
+            else:
+                dig.pending.setdefault(name, []).append((entry, counters))
             return out
 
         job.receive_logits = receive_logits
 
         orig_window = getattr(job, "sample_window", None)
         orig_sample = getattr(job, "receive_sample", None)
-        if orig_window is None or orig_sample is None:
+        if orig_sample is None:
             return
 
-        def sample_window(logits, *args, **kwargs):
-            window.clear()
-            pres = None
-            try:
-                pres = dig._pre_rows(logits)
-            except Exception as e:
-                dig._error(e)
-            out = orig_window(logits, *args, **kwargs)
-            if out is not None:
-                # (None: the job takes the serial path this step, through receive_logits)
-                window.update(pres = pres, next = 0)
-            return out
+        if orig_window is not None:
+            def sample_window(logits, *args, **kwargs):
+                window.clear()
+                pres = None
+                try:
+                    pres = dig._pre_rows(logits)
+                except Exception as e:
+                    dig._error(e)
+                out = orig_window(logits, *args, **kwargs)
+                if out is not None:
+                    # (None: the job takes the serial path this step, through receive_logits)
+                    window.update(pres = pres, next = 0)
+                return out
+
+            job.sample_window = sample_window
 
         def receive_sample(logits, next_token, *args, **kwargs):
+            taken[0] = True
             if "pres" in window:
                 i = window["next"]
                 window["next"] = i + 1
@@ -243,9 +269,13 @@ class Digester:
                 elif pres is not None:
                     dig._error(RuntimeError(f"position {i} taken from a window of {len(pres)} rows"))
                 dig.pending.setdefault(name, []).append((entry, drafts()))
+            elif queued:
+                dig.pending.setdefault(name, []).append((queued.pop(0), drafts()))
+            else:
+                dig._error(RuntimeError("a position taken that no receive_logits sampled"))
+                dig.pending.setdefault(name, []).append((None, drafts()))
             return orig_sample(logits, next_token, *args, **kwargs)
 
-        job.sample_window = sample_window
         job.receive_sample = receive_sample
 
     def _error(self, e):

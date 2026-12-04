@@ -878,3 +878,43 @@ def test_the_generator_reads_the_row_cost_from_its_argument_or_the_environment()
     assert GEN.Generator.draft_row_cost == DW.ROW_COST
     import inspect
     assert "draft_row_cost" in inspect.signature(GEN.Generator.__init__).parameters
+
+
+@pytest.mark.parametrize("policy", ["fixed", "cost", "linear"])
+@pytest.mark.parametrize("max_rows", [0, 10])
+def test_a_decode_beside_a_prompt_chunk_stays_within_the_side_rows(monkeypatch, policy, max_rows):
+    """1.6.9's row ceiling (draft_max_rows) trims the window before the draft step: the cost or linear
+    policy chooses within the trimmed window, and caps it beside a chunk on the prefill thread as it
+    does for the whole one, so no decode step beside a chunk verifies more than side_max_rows rows
+    (with the round skipped for a trimmed window, three jobs drafted 2 each beside the chunk: 9 rows)"""
+    monkeypatch.setattr(GEN, "Lane", PT.FakeLane)
+    plan = {
+        "a": dict(prompt = TOY.PROMPTS["a"], max_new = 200),
+        "c": dict(prompt = TOY.PROMPTS["c"], max_new = 200),
+        "d": dict(prompt = TOY.PROMPTS["d"], max_new = 200),
+        "b": dict(prompt = PT.long_prompt(3, 65), max_new = 30, at = 20, chunk = 16, steps = 4),
+    }
+    seen = []
+    real = GEN.Generator._begin_forward
+
+    def begin(self, input_ids, params):
+        under_way = self._side is not None or any(p.future is not None for p in self._pipe)
+        seen.append((input_ids.shape[0] * input_ids.shape[1], under_way))
+        return real(self, input_ids, params)
+
+    monkeypatch.setattr(GEN.Generator, "_begin_forward", begin)
+
+    def setup(g):
+        g.num_draft_tokens = g.max_draft_tokens = 3
+        g.draft_ids_pinned = torch.zeros((4, 3), dtype = torch.long)
+        g.draft_max_rows = max_rows
+        if policy != "fixed":
+            with_conf(g)
+            g.draft_window = policy
+            g.draft_row_cost = 0.35
+
+    _, g, _, _ = PT.drive(True, plan, setup = setup)
+    beside = [r for r, u in seen if u]
+    assert all(r <= g.side_max_rows for r in beside), sorted(set(beside))
+    if policy != "fixed":
+        assert beside and g.side_stats["beside"] > 0

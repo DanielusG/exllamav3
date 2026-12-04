@@ -2,7 +2,7 @@ from __future__ import annotations
 import os
 import threading
 import torch
-from .device_copy import to_device
+from .device_copy import host_to_device, to_device
 from .lane import current_lane, _tls as _lane_tls
 
 # Fork: the decode step's host fast path (EXL3_HOST_FASTPATH=1, off by default; FORK.md), read once
@@ -164,12 +164,15 @@ def get_for_device(
             dv = to_device(v, device)
             scache[device] = dv
     else:
-        # Pinned sources upload asynchronously: the copy is stream-ordered ahead of the kernels
-        # that consume it, so the host never stalls. Callers that reuse pinned staging buffers
-        # must not refill them until a sync point (the generator syncs every iteration when
-        # collecting sampled tokens)
-        nb = v.device.type == "cpu" and v.is_pinned()
-        dv = to_device(v, device, non_blocking = nb)
+        # Host sources upload asynchronously: the copy is stream-ordered ahead of the kernels that
+        # consume it, so the host never stalls, and a blocking copy here would wait out everything
+        # queued on the device, a chunk still on its way from the device before it included.
+        # Callers that reuse pinned staging buffers must not refill them until a sync point (the
+        # generator syncs every iteration when collecting sampled tokens)
+        if v.device.type == "cpu" and torch.device(device).type != "cpu":
+            dv = host_to_device(v, device)
+        else:
+            dv = to_device(v, device)
     cache[cache_key] = (v, dv)
     return dv
 
@@ -234,6 +237,7 @@ class GTensorCache:
 
     def __init__(self):
         self.cache = {}
+        self.gen = 0
         if HOST_FASTPATH:
             # make_key's string per (device, backing numel, dtype, tag, lane) of get_bucketed;
             # fast_gen moves whenever an entry is made or the cache is emptied. fast_views: what a
@@ -339,5 +343,6 @@ class GTensorCache:
             with self._fast_lock:
                 self.fast_gen += 1
             self.fast_views.clear()
+        self.gen += 1
 
 g_tensor_cache = GTensorCache()

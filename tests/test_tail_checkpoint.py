@@ -98,7 +98,8 @@ def _load_stubbed():
     sys.modules[f"{pkg}.tokenizer"].MMEmbedding = _Any
     stub("model.forward_cursor", ForwardCursor = _Any)
     stub("generator.pagetable", Sequence = _Any, tensor_hash_checksum = lambda ids, prev: b"",
-         content_hash_checksum = lambda ids, prev: b"", random_hash = lambda: b"")
+         content_hash_checksum = lambda ids, prev: b"", random_hash = lambda: b"",
+         is_content_hash = lambda h: h[:8] != bytes(8), prev_ids = lambda *a, **k: None)
     stub("generator.filter", Filter = _Any)
     stub("generator.loop_detect", LoopDetector = _Any)
     stub("generator.sampler", Sampler = _Any, DefaultSampler = _Any)
@@ -189,6 +190,9 @@ def make_gen(tail = PAGE, interval = 4096, chunk = 2048, room = 100, disk = None
         max_chunk_size = chunk,
         tail_checkpoint_interval = tail,
         tail_stats = dict(TAIL_STATS),
+        # (upstream 1.6.9's: its rolling checkpoint is off with the tail checkpoint, and no pipeline of its own)
+        rolling_checkpoint = False,
+        pipeline = None,
     )
 
 
@@ -209,6 +213,9 @@ def make_job(gen, chain: str, prompt: int, cached_pages: int = 0, resumed = None
     job.new_tokens = 0
     job.recurrent_state = State(job)
     job.last_recurrent_checkpoint_pos = None
+    job.regular_checkpoint_pos = None
+    job.planned_checkpoint_pos = None
+    job.rolling_stash = None
     job.tail_checkpoint_key = None
     job.prompt_tail_key = None
     job.resumed_from_tail = False
@@ -619,8 +626,9 @@ def test_a_paired_stash_frees_both_sides_in_tensor_parallel_mode():
     cache[k2] = {"position": 512, "checkpoint_size": 2 * CKPT, "target": {"tp_handle": 9}}
     assert cache.update_total_size() == 5 * CKPT
     assert cache.discard(k1)
-    assert calls == [("target", "mp_cache_recurrent_del", (id(cache), 7)),
-                     ("draft", "mp_cache_recurrent_del", (id(cache), 8))]
+    # (1.6.9: the release also says whether the ranks trim their host memory after it, here yes)
+    assert calls == [("target", "mp_cache_recurrent_del", (id(cache), 7, True)),
+                     ("draft", "mp_cache_recurrent_del", (id(cache), 8, True))]
     assert cache.current_size == 2 * CKPT and list(cache) == [k2]
 
 
@@ -775,6 +783,7 @@ def test_the_idle_flush_writes_the_tail_a_job_left_and_none_it_replaced(tmp_path
             pagetable = types.SimpleNamespace(unreferenced_pages = {}, referenced_pages = {}, max_pages = 64),
         )
         fake._queue_pages_to_disk = lambda pages, budget: (0, False)
+        fake._flush_candidates = lambda: []
         queued = GEN.Generator.flush_cache_to_disk(fake, wait = True)
         assert disk.has_state(key("a", 22)), queued        # the tail, 1024 tokens past the one before it
         assert not any(disk.has_state(key("a", p)) for p in (19, 20, 21))
@@ -948,18 +957,19 @@ def test_no_tail_checkpoint_for_a_job_in_flight_or_with_a_chunk_under_way(busy):
 
 
 def test_a_draft_is_cut_at_a_tail_boundary():
-    # the verification loop stops accepting drafts where is_checkpoint_boundary() says so, and the
-    # tail checkpoint's positions are among them only while the switch is on
+    # the verification loop stops accepting drafts where is_stash_boundary() says so (1.6.9: every
+    # checkpoint boundary, and with upstream's rolling checkpoint every page boundary), and the tail
+    # checkpoint's positions are among them only while the switch is on
     src = inspect.getsource(GEN.Generator._iterate_gen_co)
-    assert "cp_boundary = batch_states is not None and job.is_checkpoint_boundary()" in src
+    assert "cp_boundary = batch_states is not None and job.is_stash_boundary()" in src
     gen = make_gen()
     job = make_job(gen, "a", prompt = 5000)
     ingest(job)
     for _ in range(120):
         step(job)
-    assert job.is_checkpoint_boundary()
+    assert job.is_checkpoint_boundary() and job.is_stash_boundary()
     gen.tail_checkpoint_interval = 0
-    assert not job.is_checkpoint_boundary()
+    assert not job.is_checkpoint_boundary() and not job.is_stash_boundary()
 
 
 def test_the_pipeline_s_question_about_a_later_position_gets_that_position_s_answer():
@@ -973,8 +983,10 @@ def test_the_pipeline_s_question_about_a_later_position_gets_that_position_s_ans
 
 
 def test_the_requeue_checkpoint_takes_the_tail_one_s_place():
-    # the generator stashes at the position a job requeues at (maybe_stash_recurrent with the page
-    # size) after its last token: the tail checkpoint before it goes, as for any regular one
+    # a job that requeues on a page boundary (one without the MTP head: 1.6.9 requeues an MTP job one
+    # token later, below) is stashed there by the generator (maybe_stash_recurrent with the page size)
+    # after its last token, before any offer at that position: the tail checkpoint before it goes, as
+    # for any regular one
     gen = make_gen()
     cache = gen.recurrent_cache
     job = make_job(gen, "a", prompt = 5000, cached_pages = 3, resumed = {"position": 768, "checkpoint_size": CKPT})
@@ -985,6 +997,25 @@ def test_the_requeue_checkpoint_takes_the_tail_one_s_place():
     job.maybe_stash_recurrent(cache, PAGE)
     assert key("a", 30) not in cache and not cache[key("a", 31)].get("tail")
     assert job.tail_checkpoint_key is None
+
+
+def test_an_mtp_job_requeued_past_the_boundary_resumes_from_the_tail_checkpoint_there():
+    # 1.6.9 (b7818454): an MTP job requeues one token past the boundary its pages reach (Job.rq_margin), so
+    # the next segment finds the boundary page cached. The offer at the boundary (Generator.recurrent_checkpoint,
+    # at the next iteration) has left the tail checkpoint there; the requeue stash one token later stores
+    # nothing, and the next segment resumes from that tail checkpoint
+    gen = make_gen()
+    cache = gen.recurrent_cache
+    job = make_job(gen, "a", prompt = 5000, cached_pages = 3, resumed = {"position": 768, "checkpoint_size": CKPT})
+    ingest(job)
+    generate(job, 3192)                             # 8192: tail there, the one at 7936 gone
+    assert cache[key("a", 31)]["tail"] is True and key("a", 30) not in cache
+    held = dict(cache)
+    step(job)                                       # 8193, the requeue point
+    job.maybe_stash_recurrent(cache, PAGE)
+    assert dict(cache) == held and job.tail_checkpoint_key == key("a", 31)
+    rq = make_job(gen, "a", prompt = 8193, cached_pages = 32, resumed = cache[key("a", 31)])
+    assert rq.resumed_from_tail and rq.last_recurrent_checkpoint_pos == 8192
 
 
 def _generator(monkeypatch, recurrent = True, **kwargs):
