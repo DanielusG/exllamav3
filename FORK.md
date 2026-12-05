@@ -99,6 +99,51 @@ with production's flags, which turn every switch of this branch on), without the
 1.6.3 before it. Every measure below was made on 1.5.4 or 1.6.2, and where a section says a
 feature has not yet run on this base, that is about its measures and checks.
 
+## The move to 1.7.0 (2026-12-05, branch `flash-next-1.7.0`; not yet run on the cards)
+
+`git merge v1.7.0` (56e52987) into `flash-next-1.6.9`: the 15 upstream commits between the two
+tags. It runs on turboderp's published **1.7.0** wheel (cu132, torch 2.11, cp312): 1.7.0 adds
+native code (`igemm_had.cu`, the fused Hadamard kernels, `reconstruct.cu`) that its Python calls,
+so the 1.6.9 wheel does not do.
+
+What 1.7.0 brings:
+- The Qwen4 architectures (`Qwen4ForConditionalGeneration`, `Qwen4ForCausalLM`,
+  `Qwen4MoeForConditionalGeneration`, `Qwen4MoeForCausalLM`, "untested" upstream).
+  `Qwen4MoeForConditionalGeneration` (Qwen4-35B-A3B) is a subclass of Qwen4Exp's config and model:
+  the same hybrid of GDN and QSA layers, hyperconnections, PLE n-gram table and one-layer MTP head
+  as Flash-Next, with other sizes. Every fork feature that acts on Flash-Next acts on it in the
+  same way.
+- An INT8 tensor-core prefill path, on by default (`EXL3_INT8_PREFILL=1`). It applies to `mul1`
+  linears up to K 5 when a chunk reconstructs (more than 144 rows). The gated activation of a dense
+  `GatedMLP` is fused into the `down_proj` quantization.
+- The deferred residual of blocks without hyperconnections, now in the prefill as well.
+- The QSA pool update for pass-through widths that are not a power of two.
+
+**One conflict**, in the constants of `block_sparse_mlp.py`. 1.7.0 takes `MAX_BSZN` from `mlp.py`
+(32, the statics of the one-call decode paths) and splits `_bszn_max` (the rows that take the
+fused decode kernels) from `_bszn_cap` (the rows its scratch is sized for). The fork's
+`HOST_FASTPATH` line is kept. The fork's eligibility checks call `_bszn_max`, and both values are
+32 on CUDA, as before.
+
+**Checked across the merge**, without conflicts:
+- The deferred residual in the prefill. The hyperconnection branch of `TransformerBlock.forward`
+  comes before the deferral, so Flash-Next and Qwen4 never defer. `ForwardCursor` runs modules one
+  at a time without `resid_defer`, as before.
+- The INT8 path's workspaces. Chunk-sized calls allocate their own (`get_scratch` above the static
+  rows), and decode-sized ones key theirs per lane, so the prefill thread and the pipeline need
+  nothing more.
+- The raw-key ring kernels of "The QSA indexer's raw keys" still lay out the pass-through part as
+  `tl.arange(0, PASS)`. 1.7.0 fixed that only in `_qsa_pool_update_kernel`: Triton refuses a
+  `PASS` that is not a power of two. The widths in use are fine (Flash-Next and Qwen4-35B-A3B: a
+  128-wide indexer key with 64 rotated, `PASS` 64). The transformers defaults for the dense Qwen4
+  (256 with 64 rotated) would not compile with `EXL3_QSA_RAW_TAIL`. Not ported, since it cannot be
+  run here.
+
+Tests, on the development machine without a GPU (2026-12-05): the fork's own (`python -m pytest
+--noconftest tests/test_*.py`, `EXL3_TEST_DISK_DIR` on btrfs) 761 passed, 28 skipped (CUDA and
+Triton only), as on 1.6.9. Upstream's two new test files (the INT8 prefill, the QSA pool update)
+need CUDA. Like 1.6.9, nothing of this branch has run on the cards yet.
+
 ## The move to 1.6.9 (2026-12-04, branch `flash-next-1.6.9`; not yet run on the cards)
 
 `git merge v1.6.9` into `master` (upstream v1.6.3 plus the fork): the 260 upstream commits
