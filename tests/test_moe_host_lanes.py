@@ -68,6 +68,12 @@ class Stream:
         self.put(("record", ev))
         ev.synchronize()
 
+    def wait_stream(self, other):
+        """What follows on this stream waits for everything issued on `other` so far."""
+        ev = Event(self.sim)
+        other.put(("record", ev))
+        self.put(("wait_event", ev))
+
 
 class Event:
     def __init__(self, sim):
@@ -223,6 +229,8 @@ def fake_ext(sim):
     ext = types.SimpleNamespace()
     ext.exl3_moe_cpu_set_memops = lambda on: None
     ext.exl3_moe_flag_wait = lambda addr, value, abort: sim.current().put(("wait", addr, value))
+    # (1.7.4: the streamed path's weight DMAs are raw-pointer copies, see cuda_memcpy_async below)
+    ext.cuda_memcpy_async = lambda dst, src, n, kind: cuda_memcpy_async(sim, dst, src, n, kind)
     ext.moe_split_issue = lambda *a: sim.current().put(("kernel", "issue"))
     ext.moe_split_collect_add = lambda *a: sim.current().put(("kernel", "collect"))
 
@@ -296,7 +304,8 @@ def load():
     stub("ext", exllamav3_ext = types.SimpleNamespace(
         exl3_moe_cpu_set_memops = lambda on: None, exl3_moe_cpu_core_order = lambda: ([], 0)))
     stub("util.device_copy", host_to_device = lambda t, device: t)
-    stub("model.moe_cpu_affinity", plan_host_cpus = None, default_worker_threads = None,
+    stub("util.backend", MOE_MEMOPS = True)     # (1.7.4: the CUDA default of EXL3_MOE_MEMOPS)
+    stub("model.moe_cpu_affinity", plan_host_cpus = None, parse_host_lps = None, default_worker_threads = None,
          apply_process_affinity = None, process_cpus = None)
     stub("util.misc", Cleanupper = lambda: None, install_parent_death_signal = lambda: None)
     stub("util.shm", check_shm_capacity = lambda *a: None)
@@ -775,7 +784,11 @@ def test_the_streamed_prefill_never_makes_a_shared_stream_wait():
     # flags are waited for on the copy stream only, and the wait for a landed batch is the
     # host's on a lane that shares the stream (host_waits)
     import ast
-    fn = _host_function("_submit_prefill_streamed")
+    # (1.7.4: the streamed path is _prepare_prefill_streamed, which issues the tail and the first
+    # batches' DMA, _enqueue_stream_batch_dma, and finish_prefill, which computes and collects; fork:
+    # its body is _finish_prefill, under a guard that releases what a raise leaves, abandon_prefill)
+    fn = ast.Module(body = [_host_function(n) for n in (
+        "_prepare_prefill_streamed", "_enqueue_stream_batch_dma", "finish_prefill", "_finish_prefill")], type_ignores = [])
     parents = {}
     for node in ast.walk(fn):
         for child in ast.iter_child_nodes(node):
@@ -833,6 +846,9 @@ class FakeVram:
     def __getitem__(self, sl):
         return FakeVramSlice(self, sl.start or 0)
 
+    def data_ptr(self):
+        return _ptr(self)
+
 
 class FakeVramSlice:
     def __init__(self, vram, start):
@@ -876,6 +892,9 @@ class FakeArena:
     def __getitem__(self, sl):
         return ArenaSlice(self.sim, (sl.start * 2) // EXP_B)
 
+    def data_ptr(self):
+        return _ptr(self)
+
 
 class PinnedSlice:
     def __init__(self, sim, ws):
@@ -888,8 +907,55 @@ class FakePinned:
         self.sim = sim
         self.ws = ws
 
+    def data_ptr(self):
+        return _ptr(self)
+
     def __getitem__(self, sl):
         return PinnedSlice(self.sim, self.ws)
+
+
+# Addresses of the fakes above, for 1.7.4's raw-pointer copies (ext.cuda_memcpy_async): each fake
+# gets a span of its own, and an address resolves back to the fake and the offset into it. The
+# registry keeps the fakes alive, so an id is never reused for another one
+_PTRS = {}
+_SPAN = 1 << 32
+
+
+def _ptr(obj):
+    key = id(obj)
+    if key not in _PTRS:
+        _PTRS[key] = ((len(_PTRS) + 1) * _SPAN, obj)
+    return _PTRS[key][0]
+
+
+def _resolve(addr):
+    base = (addr // _SPAN) * _SPAN
+    for b, obj in _PTRS.values():
+        if b == base:
+            return obj, addr - base
+    raise KeyError(addr)
+
+
+def cuda_memcpy_async(sim, dst, src, nbytes, kind):
+    """ext.cuda_memcpy_async on the current stream: from the pinned arena (a run of contiguous
+    experts, _coalesced_h2d_arena) or from a slot's pinned side (the staged path) into a VRAM
+    slot, when the stream gets to it"""
+    vram, doff = _resolve(dst)
+    src_obj, soff = _resolve(src)
+
+    def run():
+        if isinstance(src_obj, FakeArena):
+            for i in range(nbytes // EXP_B):
+                vram.blocks[doff // EXP_B + i] = soff // EXP_B + i
+        else:
+            staged = sim.pinned.get(src_obj.ws)
+            if staged is None:
+                sim.errors.append(f"cuda:{vram.device} slot {vram.ws}: copied an empty pinned slot")
+                return
+            for bi, e in enumerate(staged[1]):
+                vram.blocks[doff // EXP_B + bi] = e
+
+    sim.current().put(("copy", run))
 
 
 def stager(sim):
@@ -989,8 +1055,10 @@ def streamed_layers(h, sim, lane, device, layers, start = None):
     y = torch.zeros((ROWS, H), dtype = torch.half)
     flat = sel.reshape(-1)
     for layer in range(layers):
-        h._submit_prefill_streamed(layer, y, sel, w, SPEC, list(range(E)), st, [ROWS * TOPK // E] * E,
-                                   flat, flat + 1, 0)
+        # (1.7.4: the two phases of the streamed path, with no tail: every expert is streamed)
+        state = h._prepare_prefill_streamed(layer, y, sel, w, SPEC, list(range(E)), st, [ROWS * TOPK // E] * E,
+                                            flat, flat + 1, 0, 0)
+        h.finish_prefill(state)
     sim.passes[device].synchronize()
 
 
@@ -1051,7 +1119,8 @@ def test_the_stage_lock_covers_the_slot_the_stage_ring_and_the_copy_that_frees_i
     # stream whose waits on the stage flags came out of the order of their sequence numbers
     # would wait for a tenant staged behind it)
     import ast
-    fn = _host_function("_submit_prefill_streamed")
+    # (1.7.4: one batch's slot, stage job and copy are _enqueue_stream_batch_dma's)
+    fn = _host_function("_enqueue_stream_batch_dma")
     locks = [n for n in ast.walk(fn) if isinstance(n, ast.With)
              and any(ast.unparse(i.context_expr) == "self._stage_lock" for i in n.items)]
     assert len(locks) == 1
@@ -1065,6 +1134,49 @@ def test_the_stage_lock_covers_the_slot_the_stage_ring_and_the_copy_that_frees_i
     assert len(calls) == 3 and all(id(n) in inside for n in calls)
     reads = [n for n in ast.walk(fn) if isinstance(n, ast.Subscript) and ast.unparse(n.value) == "self.v_stage_jobs"]
     assert reads and all(id(n) in inside for n in reads)
+
+
+def _switch_before_each_take(monkeypatch):
+    """A thread switch before every slot a lane takes: the interpreter may make one between two
+    takes of a layer, and with two lanes it lets the other lane take in between"""
+    take = HOST.MoeCpuHost._enqueue_stream_batch_dma
+
+    def switching(self, *a, **k):
+        time.sleep(0.002)
+        return take(self, *a, **k)
+
+    monkeypatch.setattr(HOST.MoeCpuHost, "_enqueue_stream_batch_dma", switching)
+
+
+def _wrong_weights(sim):
+    return [e for e in sim.errors if "was streamed" in e]
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_a_lane_never_takes_a_slot_of_its_own_still_in_flight(monkeypatch, pinned):
+    # 1.7.4's begin_prefill takes up to num_wslots slots for a layer's first batches before the
+    # layer's GPU-resident experts run, and finish_prefill computes them afterwards. In one
+    # rotation shared by the two lanes, the other lane's takes in between could hand a lane one of
+    # its own slots still in flight: its consumed event is then an older tenant's, and the DMA
+    # lands over weights not yet read. A lane other than 0 takes from its card's own rotation
+    _switch_before_each_take(monkeypatch)
+    sim, h, failed, threads = two_lanes_streaming(monkeypatch, pinned, layers = 12, hold = 0.01, patience = 2.0)
+    assert not any(t.is_alive() for t in threads) and not failed, failed
+    assert sim.errors == []
+    assert all(not s.ops for s in sim.streams)
+    assert h.wseq == 2 * 12 * E // 2
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_the_shared_rotation_would_overwrite_a_slot_in_flight(monkeypatch, pinned):
+    # The test above can fail: the same two lanes taking every slot from the shared rotation, as
+    # lane 0 does (the merge of 1.7.4 did that for every lane), compute experts whose slot was
+    # refilled before they read it
+    _switch_before_each_take(monkeypatch)
+    monkeypatch.setattr(HOST, "current_lane", lambda: 0)
+    sim, h, failed, threads = two_lanes_streaming(monkeypatch, pinned, layers = 12, hold = 0.01, patience = 2.0)
+    assert not any(t.is_alive() for t in threads) and not failed, failed
+    assert _wrong_weights(sim)
 
 
 def test_the_trim_of_held_sources_survives_the_other_lane(monkeypatch):
@@ -1083,3 +1195,213 @@ def test_the_trim_of_held_sources_survives_the_other_lane(monkeypatch):
     y, sel, w = rows(CAP)
     h._issue_compute(0, y, sel, w, h.specs[0], torch.zeros((CAP, H)), H)
     assert len(h._handoff_held) == 65
+
+
+# --------------------------------------------------------------------------------------------
+#   A pass that raises between a split layer's submit and its collect
+# --------------------------------------------------------------------------------------------
+
+SPLIT_ROWS = 24     # a prompt chunk's rows: 16 on experts 0 and 1 (streamed), 8 on 2 and 3 (the tail)
+
+
+def _split_module():
+    """block_sparse_mlp_cpu.py, loaded beside the host module (same stubs, same lanes)."""
+    full = f"{PKG}.modules.block_sparse_mlp_cpu"
+    mod = sys.modules.get(full)
+    if mod is None:
+        spec = importlib.util.spec_from_file_location(
+            full, os.path.join(REPO, "exllamav3", "modules", "block_sparse_mlp_cpu.py"))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[full] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def _forward_guard(body):
+    """BlockSparseMLP.forward as it is in block_sparse_mlp.py (which needs the extension to load),
+    read off its source and run with `body` in place of the forward's body (_forward_body)."""
+    import ast
+    path = os.path.join(REPO, "exllamav3", "modules", "block_sparse_mlp.py")
+    with open(path) as f:
+        tree = ast.parse(f.read())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BlockSparseMLP")
+    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "forward")
+    fn.decorator_list = []
+    ns = {"torch": torch, "BlockSparseMLP": types.SimpleNamespace(_forward_body = body),
+          "BlockSparseMLP_CPU": _split_module().BlockSparseMLP_CPU}
+    exec(compile(ast.Module(body = [fn], type_ignores = []), path, "exec"), ns)
+    return ns["forward"]
+
+
+def _split_layer(h):
+    """A split layer as far as cpu_split_submit / cpu_split_combine go: every expert on the worker
+    (cpu_split_first 0), no dynamic placement."""
+    class Layer(_split_module().BlockSparseMLP_CPU):
+        pass
+    m = Layer()
+    m._cpu_init_state()
+    m.cpu_split_first = 0
+    m.cpu_layer_idx = 0
+    m.routing_first = None
+    m.cpu_host = h
+    return m
+
+
+def _split_chunk():
+    sel = torch.tensor([[0, 1]] * 16 + [[2, 3]] * 8, dtype = torch.long)
+    return (torch.zeros((SPLIT_ROWS, H), dtype = torch.half), sel,
+            torch.ones((SPLIT_ROWS, TOPK), dtype = torch.half))
+
+
+def _raising_split(monkeypatch, lane, where, exc, patience = 5.0):
+    """
+    On `lane`, one layer of a prompt chunk through the real cpu_split_submit (1.7.4's streamed
+    prefill: begin_prefill publishes the tail and the first batch's DMA) and BlockSparseMLP.forward's
+    guard, raising `exc` where `where` says: "tiers", in the GPU-resident tiers between the submit
+    and the collect; "finish", in a streamed batch's compute inside finish_prefill; "decode", a
+    decode-size layer (the fused issue) raising before its collect. Then the next chunk's layer (or
+    two decode steps' layers, so that the worker slots of the lane are taken again) is run to the
+    end, and the host waits for the pass's stream. Runs in a thread with a timeout: a slot left
+    behind shows as a host wait that never ends, or a thread still alive, never as a hung test.
+    """
+    sim = Sim(patience = patience)
+    h = streaming_host(monkeypatch, sim, True, 8)
+    h.specs = [dict(SPEC, topk = TOPK)] * 64
+    h.stream_min_rows = 16
+    h.stream_t_beside = 0
+    sim.passes = {d: Stream(sim, f"pass{d}") for d in (0, 1)}
+    sim.states = {d: stream_state(sim, d) for d in (0, 1)}
+    sim.states[0]["stream_t"] = 12
+    h.sstate = {0: sim.states[0]}
+    m = _split_layer(h)
+    bg = sim.run()
+    result = {}
+
+    def boom():
+        raise exc("injected")
+
+    def first(self, x, params, out_dtype):
+        if where == "decode":
+            y, sel, w = rows(2)
+            p, pending = self.cpu_split_submit(y, 2, sel, w)
+            assert pending[0] == "fused"
+            boom()
+        y, sel, w = _split_chunk()
+        p, pending = self.cpu_split_submit(y, SPLIT_ROWS, sel, w)
+        assert pending[0] == "streamed_prefill" and pending[1]["tail_jobs"]
+        if where == "tiers":
+            boom()
+        dq = h._dq_linear
+        h._dq_linear = lambda *a, **k: boom()
+        try:
+            self.cpu_split_combine(None, p, pending, (SPLIT_ROWS, H))
+        finally:
+            h._dq_linear = dq
+
+    def then(self, x, params, out_dtype):
+        if where == "decode":
+            for _ in range(2):
+                y, sel, w = rows(2)
+                p, pending = self.cpu_split_submit(y, 2, sel, w)
+                self.cpu_split_combine(torch.zeros((2, H)), p, pending, (2, H))
+            return None
+        y, sel, w = _split_chunk()
+        p, pending = self.cpu_split_submit(y, SPLIT_ROWS, sel, w)
+        return self.cpu_split_combine(None, p, pending, (SPLIT_ROWS, H))
+
+    def scenario():
+        try:
+            if lane:
+                LANE.Lane(lane, [0]).enter()
+            sim.tls.stream = sim.passes[0]
+            try:
+                _forward_guard(first)(m, None, {})
+            except exc:
+                result["raised"] = True
+            _forward_guard(then)(m, None, {})
+            sim.passes[0].synchronize()
+            result["held"] = (m.__dict__.get("_split_held"), m.__dict__.get("_split_held_lanes"))
+            result["ok"] = True
+        except BaseException as e:
+            result["error"] = repr(e)
+
+    t = threading.Thread(target = scenario, daemon = True)
+    t.start()
+    t.join(4 * patience)
+    alive = t.is_alive()
+    sim.stop = True
+    bg.join(5)
+    return sim, h, result, alive
+
+
+CASES = [("tiers", torch.OutOfMemoryError), ("tiers", KeyboardInterrupt), ("finish", torch.OutOfMemoryError),
+         ("decode", torch.OutOfMemoryError)]
+
+
+@pytest.mark.parametrize("where,exc", CASES)
+@pytest.mark.parametrize("lane", [0, 1])
+def test_a_layer_that_raises_before_its_collect_leaves_the_next_one_served(monkeypatch, lane, where, exc):
+    # Since 1.7.4 a prompt chunk's CPU tail is published by begin_prefill, before the layer's
+    # GPU-resident tiers, and collected only at the end of finish_prefill: an exception in between
+    # (a VRAM OOM in the tiers or in a streamed batch, an interrupt) used to leave the tail's jobs
+    # without their consumed flags, and the next job on their worker slots (the request made again,
+    # the next chunk) waited for them for ever. The same for a decode-size layer's fused job. The
+    # forward's guard completes them (cpu_split_drain) and finish_prefill its own (abandon_prefill)
+    if where == "decode" and lane:
+        pytest.skip("decode-size layers run on lane 0 (the prefill lanes take chunks of 33 rows or more)")
+    sim, h, result, alive = _raising_split(monkeypatch, lane, where, exc)
+    assert not alive and result.get("ok"), result
+    assert result.get("raised")
+    assert sim.errors == []
+    assert all(not s.ops for s in sim.streams), [(s.name, list(s.ops)[:1]) for s in sim.streams if s.ops]
+    assert len(sim.served) == int(h.v_jobs_tail[0])
+    held, held_lanes = result["held"]
+    assert held is None and not held_lanes
+    # A lane's handoff copies are let go once the host has seen them run
+    assert h._handoff_held == {}
+
+
+@pytest.mark.parametrize("lane", [0, 1])
+def test_without_the_guard_the_next_chunk_waits_for_ever(monkeypatch, lane):
+    # The test above can fail: with the forward's guard a no-op (upstream's 1.7.4), the next chunk's
+    # tail waits for the abandoned tail's consumed flags
+    monkeypatch.setattr(_split_module().BlockSparseMLP_CPU, "cpu_split_drain", lambda self: None)
+    sim, h, result, alive = _raising_split(monkeypatch, lane, "tiers", torch.OutOfMemoryError, patience = 1.0)
+    assert alive or "a host wait never ends" in result.get("error", ""), result
+    assert len(sim.served) < int(h.v_jobs_tail[0])
+
+
+def test_a_demotion_waits_for_the_arena_s_dma_in_flight(monkeypatch):
+    # The streamed prefill reads the pinned arena on each card's copy stream, issued by
+    # begin_prefill ahead of the layer's compute; a demotion writes an expert into the arena on the
+    # promotion stream. The write waits for the DMAs issued so far, and only once per batch issued
+    sim = Sim()
+    h = streaming_host(monkeypatch, sim, True, 8)
+    h.specs = [dict(SPEC, topk = TOPK)] * 64
+    sim.states = {d: stream_state(sim, d) for d in (0, 1)}
+    h.sstate = dict(sim.states)
+    promo = Stream(sim, "promo")
+    h._promo = {0: dict(stream = promo, raw = torch.zeros(EXP_B // 2, dtype = torch.int16))}
+    h.layer_auxloc = [[[]] * E] * 8
+    h.arena_views = [torch.zeros(E * EXP_B // 2, dtype = torch.int16)]
+    monkeypatch.setattr(HOST.MoeCpuHost, "_promo_parts", lambda self, layer, linears: [])
+    order = []
+    monkeypatch.setattr(HOST.ext, "cuda_memcpy_async",
+                        lambda dst, src, n, kind: sim.current().put(("copy", lambda: order.append("arena write"))))
+    linears = (None, types.SimpleNamespace(trellis = torch.zeros(1)), None)
+    # A batch's DMA on card 1's copy stream, held up behind the worker
+    gate = ("gate", 0)
+    copy1 = sim.states[1]["copy_stream"]
+    copy1.put(("wait", gate, 1))
+    copy1.put(("copy", lambda: order.append("dma")))
+    sim.states[1]["dma_n"] = 1
+    h.demote_expert(0, 1, linears)
+    sim.settle()
+    assert order == []
+    sim.flags[gate] = 1
+    sim.settle()
+    assert order == ["dma", "arena write"]
+    # No batch issued since: the next demotion does not wait again
+    issued = len(promo.issued)
+    h.demote_expert(0, 2, linears)
+    assert [k for _, k in promo.issued[issued:]] == ["copy", "record"]

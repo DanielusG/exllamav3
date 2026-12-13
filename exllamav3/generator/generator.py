@@ -84,6 +84,9 @@ class _SidePass:
 # (launch-all-samplers, one pinned stage, one synchronize) path
 _NO_BATCH_READBACK = False
 
+# Hot CPU MoE polling through plain (non-speculative) decode, see iterate(); EXL3_MOE_CPU_DECODE_HOT=0 disables
+_DECODE_HOT = os.environ.get("EXL3_MOE_CPU_DECODE_HOT", "1") != "0"
+
 class Generator:
 
     # The fork's state that iterate() reads, as __init__ leaves it with every switch off, for a
@@ -123,6 +126,7 @@ class Generator:
     # defaults keep iterate() valid on stubbed instances)
     sparse_head = None
     _sparse_flag = False
+    _decode_hot = False
 
     def __init__(
         self,
@@ -153,7 +157,7 @@ class Generator:
         pipelined_prefill: bool = True,
         ngram_match_min: int = 0,
         dynamic_draft_tokens: bool = False,
-        draft_confidence: float = 0.4,
+        draft_confidence: float | None = None,
         record_draft_stats: bool = False,
         ngram_corpus: str | None = None,
         hybrid_draft_tokens: int = 0,
@@ -260,15 +264,16 @@ class Generator:
             drafting, whose draft length already adapts through the match length.
 
         :param draft_confidence:
-            Used with dynamic_draft_tokens and a draft model: target acceptance probability for drafted
-            positions, evaluated against an online mapping from drafter confidence scores to observed
-            acceptance rates. Scale-free and portable across model pairs. For DFlash (block produced at fixed
-            cost) the block is cut at the first position whose estimated conditional acceptance drops below
-            the target. For AR and MTP drafters (one forward per position, and a position only pays off if
-            everything before it is accepted too) drafting stops when the running product of conditional
-            estimates - the probability that the next position actually contributes a token - falls below the
-            target. Lower values keep longer drafts; higher values truncate more aggressively. Ignored for
-            n-gram drafting.
+            Used with dynamic_draft_tokens and a draft model: target cumulative acceptance probability
+            for drafted positions, evaluated against an online mapping from drafter confidence scores
+            to observed conditional acceptance rates. Scale-free and portable across model pairs. A
+            drafted position only yields a token if every position before it is accepted too, so
+            drafting stops (AR, sequential MTP) or the drafted block is truncated before verification
+            (DFlash, block MTP) where the running product of conditional estimates falls below the
+            target. Defaults to 0.25 for block drafters (fixed drafting cost, only marginal target
+            verify cost per kept position) and 0.4 for sequential drafters (one drafter forward per
+            position). Lower values keep longer drafts; higher values truncate more aggressively.
+            Ignored for n-gram drafting.
 
         :param record_draft_stats:
             Append (position, window, accepted) per verification round to job.draft_stats, for analysis.
@@ -625,6 +630,7 @@ class Generator:
         self.job_serial = 0
         self.pending_jobs = []
         self.active_jobs = []
+        self._decode_hot = False
 
         # Filter threads
         self.filter_pool = ThreadPoolExecutor(max_workers = 16)
@@ -930,6 +936,9 @@ class Generator:
         self.draft_calibrator = None
         self._draft_conf_round = None
         if self.dynamic_draft and self.draft_model is not None:
+            if draft_confidence is None:
+                is_block = self.dflash_draft or self.draft_model.caps.get("block_draft", False)
+                draft_confidence = 0.25 if is_block else 0.4
             self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence)
 
         # The MTP draft window chosen per step from a measured cost curve (_dw_begin). The policy
@@ -977,10 +986,11 @@ class Generator:
             # target's head and the subset mirrors it
             own = getattr(self.draft_model, "sparse_head_linear", None)
             lm = own() if own is not None else model.modules[model.logit_layer_idx]
+            vocab_size = getattr(model.config, "unpadded_vocab_size", None) or model.config.vocab_size
             self.sparse_head = lm.make_sparse_head(
                 sparse_draft_head,
-                model.config.vocab_size,
-                profile_path = token_stats_path(model.config.directory, model.config.vocab_size),
+                vocab_size,
+                profile_path = token_stats_path(model.config.directory, vocab_size),
                 embedding = model.modules[0] if self.mtp_draft else None,
             )
             self.sparse_head.benchmark()
@@ -1385,6 +1395,12 @@ class Generator:
         # Regular generation
         else:
             draft_tokens = None
+            if _DECODE_HOT and not self._decode_hot:
+                # Keep the CPU MoE workers polling between plain decode steps: the gap between steps
+                # (sampling, host bookkeeping) outlasts their spin budget, and a napping worker wakes
+                # late for the first CPU layer of every step. Cleared below once no job is active
+                set_moe_cpu_hot(self.model.config, text = True, draft = False)
+                self._decode_hot = True
 
         # Long suffix-match draft over the regular one, when a job is repeating its context
         if self.hybrid_draft_tokens and not staggered:
@@ -1397,6 +1413,9 @@ class Generator:
         if not self.active_jobs and self.draft_model and self.mtp_draft:
             # No draft follows the last verify: let the workers nap
             set_moe_cpu_hot(self.model.config, text = False, draft = False)
+        if self._decode_hot and not self.active_jobs:
+            set_moe_cpu_hot(self.model.config, text = False, draft = False)
+            self._decode_hot = False
         if round_start is not None and draft_tokens is not None:
             # MTP drafts one token per head call; DFlash drafters take one head call for the whole block
             drafted = draft_tokens.shape[-1]
@@ -2040,16 +2059,14 @@ class Generator:
                 continue
             draft_conf = params.get("draft_conf")
             if block:
-                # The block is drafted already: cut the verified part at the first position whose confidence
-                # falls below the calibrated threshold, taking the longest cut across rows, and keep the
-                # whole block with its scores for labelling (as iterate_draftmodel_dflash_gen)
+                # The block is drafted already: cut the verified part where the running product of
+                # estimated conditional acceptance probabilities falls below the target, taking the
+                # longest cut across rows, and keep the whole block with its scores for labelling
+                # (as iterate_draftmodel_dflash_gen)
                 window = new_ids.shape[-1]
                 if cal is not None and draft_conf is not None:
                     conf = draft_conf.float().cpu()
-                    below = conf < cal.threshold()
-                    first_below = below.int().argmax(dim = 1)
-                    cuts = torch.where(below.any(dim = 1), first_below, torch.full_like(first_below, window))
-                    window = int(cuts.max().item())
+                    window = max(cal.reach_cut(row) for row in conf.tolist())
                     self._draft_conf_round = {"ids": new_ids.cpu(), "conf": conf, "window": window}
                     if window == 0:
                         return None
@@ -2308,20 +2325,19 @@ class Generator:
         # Crop out the first token after sampling to keep batch contiguous for lm_head
         new_ids = new_ids[:, 1:]
 
-        # Confidence-calibrated truncation: cut the batch window at the first position whose
-        # drafter confidence falls below the calibrated threshold, taking the longest cut across
-        # rows (jobs wanting less just reject earlier). The full block and
-        # its scores are kept so iterate_gen can label the verified positions afterwards
+        # Confidence-calibrated truncation: every verified position costs the target a row (on a MoE
+        # target, the experts that row alone routes to), and it only pays off if everything before it
+        # is accepted. Cut the batch window where the running product of estimated conditional
+        # acceptance probabilities falls below the target, taking the longest cut across rows (jobs
+        # wanting less just reject earlier). The full block and its scores are kept so iterate_gen
+        # can label the verified positions afterwards (including position 0 via the bonus token when
+        # w_used == 0)
         draft_conf = params.get("draft_conf")
         if self.draft_calibrator is not None and draft_conf is not None:
             conf = draft_conf[:batch_size, 1:].float().cpu()
             ids_full = new_ids[:batch_size, :].cpu()
-            thr = self.draft_calibrator.threshold()
-            below = conf[:, :window] < thr
-            any_below = below.any(dim = 1)
-            first_below = below.int().argmax(dim = 1)
-            cuts = torch.where(any_below, first_below, torch.full_like(first_below, window))
-            w_used = int(cuts.max().item())
+            cal = self.draft_calibrator
+            w_used = max(cal.reach_cut(row) for row in conf[:, :window].tolist())
             self._draft_conf_round = {"ids": ids_full, "conf": conf, "window": w_used}
             if w_used == 0:
                 return None
@@ -3860,11 +3876,16 @@ class Generator:
         workers' hot polling moves from the main model to the MTP head, and the promote-on-miss decide runs (its
         transfers queue on the promotion stream, so only the compute stream is waited on)"""
         config = self.model.config
-        if self.mtp_draft:
+        # Only move hot polling away from the main text worker when a non-"text" CPU worker exists
+        # (covers both whole-layer and split-expert MTP offload; when moe_cpu_hosts is absent on
+        # stand-in configs, fall through to set_moe_cpu_hot which no-ops if no hosts exist)
+        hosts = getattr(config, "moe_cpu_hosts", None)
+        handoff_hot = self.mtp_draft and (hosts is None or any(c != "text" for c in hosts))
+        if handoff_hot:
             set_moe_cpu_hot(config, text = False, draft = False)
         promote_tick(config.infer_params)
         torch.cuda.current_stream(device).synchronize()
-        if self.mtp_draft:
+        if handoff_hot:
             set_moe_cpu_hot(config, text = False, draft = True)
 
 
@@ -4196,7 +4217,10 @@ class Generator:
                 self._sync_verify_pass(batch_logits.device)
             else:
                 promote_tick(self.model.config.infer_params)
-                if self.mtp_draft:
+                # (as _sync_verify_pass since 1.7.4: the hot polling moves to the MTP head only when a CPU worker
+                # other than the main model's exists; without one the main model's stays hot)
+                hosts = getattr(self.model.config, "moe_cpu_hosts", None)
+                if self.mtp_draft and (hosts is None or any(c != "text" for c in hosts)):
                     set_moe_cpu_hot(self.model.config, text = False, draft = True)
             if staged_jobs:
                 self._note_readbacks(1)
@@ -4503,7 +4527,12 @@ class Generator:
         if er is None or self.recurrent_cache is None:
             return None
         try:
-            return er.keep(job)
+            st = er.keep(job)
+            if st is not None:
+                # (upstream's cache salt, for a state on the first page, which no previous hash ties to its
+                # chain: see Job.allocate_pages)
+                st.salt_hash = getattr(job, "salt_hash", None)
+            return st
         except Exception as e:
             er.stats["errors"] = er.stats.get("errors", 0) + 1
             if er.stats["errors"] == 1:
@@ -5046,6 +5075,7 @@ class Generator:
 
         prompts = prompt if isinstance(prompt, list) else [prompt]
         batch_size = len(prompts)
+        jobs = []
         for idx, p in enumerate(prompts):
             if isinstance(p, str):
                 input_ids = self.tokenizer.encode(
@@ -5089,8 +5119,18 @@ class Generator:
 
             if seed is not None: seed += 1
 
-            serial = self.enqueue(job)
-            order[serial] = idx
+            jobs.append(job)
+
+        try:
+            for idx, job in enumerate(jobs):
+                serial = self.enqueue(job)
+                order[serial] = idx
+        except Exception:
+            for job in reversed(jobs):
+                if job in self.pending_jobs:
+                    self.cancel(job)
+            raise
+        del jobs
 
         # Collect outputs until all jobs finish
         completions = [""] * batch_size

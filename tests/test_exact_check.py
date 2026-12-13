@@ -1860,9 +1860,10 @@ def test_the_library_still_has_what_the_child_reads():
     assert 'FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"' in _src("modules", "block_sparse_mlp.py")
     assert 'os.environ.get("EXL3_MOE_RECON_DET", os.environ.get("EXL3_MOE_FUSED_DET", "0"))' in _src("modules", "moe_batch_recon.py")
     # (1.6.9: act_limit2 before num_active and the processing order after m_tile; the slot scratch is the
-    # two None after n_act, output_scratch and fused_base)
+    # two None after n_act, output_scratch and fused_base. 1.7.1 passes a processing order, ord_t, and
+    # nests the call one level deeper)
     assert "float(spec[\"act_limit\"] or 0.0), float(spec[\"act_limit2\"] or 0.0),\n" \
-           "                        n_act, None, None, lo, hi, mt, None\n" in host
+           "                            n_act, None, None, lo, hi, mt, ord_t\n" in host
     assert 'getenv("EXL3_GRAPHS")' in _src("exllamav3_ext", "graph.cu")
     # The sweep is reached through the module's global, from the drain and the overdue fallback:
     # a function-local import in the generator (read at every call), no import of it elsewhere

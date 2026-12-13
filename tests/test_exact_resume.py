@@ -270,6 +270,45 @@ def test_the_partial_page_taken_by_another_conversation(generators):
     assert_kv(g, job, nxt[:-1])
 
 
+def test_no_exact_resume_into_a_page_another_live_job_holds_complete(generators):
+    """The first turn ends 100 tokens into page 2 (a state kept). The second turn, its sequence and 600 tokens
+    more, resumes from that state, completes page 2 and stays active. A third prompt, the first turn's
+    sequence, 300 of those tokens and other ones, shares pages 0..2 with the second and differs inside page 3;
+    no checkpoint covers page 2, so the page table caps it there, where the state is. Page 2 of the third job is
+    the second job's (found by its hash, complete, two references): the exact resume would copy the bank's
+    partial page into it and move its position back to 100 under the second job. It takes the regular resume
+    instead (missed "shared"), and the second job's page stays as it was"""
+    g = generators(n_pages = 14)
+    kept = end_turn(g, turn(g, FIRST))
+    assert kept is not None and (kept.p, kept.n) == (2, 100)
+    x = [3000 + i for i in range(600)]
+    second = turn(g, FIRST + x)
+    assert second.sequences[0].exact_resumed is kept
+    page2 = second.sequences[0].allocated_pages[2]
+    assert page2.kv_position == PAGE and page2.ref_count == 1
+
+    g.model.passes.clear()
+    third_ids = FIRST + x[:300] + [5000 + i for i in range(200)]
+    third = PR.make_job(g, third_ids)
+    for _ in range(3):
+        g.iterate()
+        if third in g.active_jobs:
+            break
+    seq = third.sequences[0]
+    assert seq.allocated_pages[2] is page2 and page2.ref_count == 2, "the scenario: page 2 shared by hash"
+    assert seq.exact_resumed is None and seq.exact_missed == "shared"
+    assert g.exact_resume.stats["missed"] == {"shared": 1} and g.exact_resume.stats["resumed"] == 1
+    assert page2.kv_position == PAGE
+    # The second job's page holds its own K/V still, in both caches; the third job is read up to its end
+    assert_kv(g, second, (FIRST + x)[:-1])
+    PR.ingest(g, third)
+    assert page2.kv_position == PAGE
+    assert_kv(g, second, (FIRST + x)[:-1])
+    assert_state(g, third, third_ids[:-1])
+    assert_kv(g, third, third_ids[:-1])
+    g.pagetable.validate_pagetable(g.active_jobs)
+
+
 def test_the_pages_before_the_end_taken_by_another_conversation(generators):
     """Another conversation needs every page of the pool: the pages before the end go too, and the next
     turn is the regular resume from what is left (the state stays kept, unused)"""

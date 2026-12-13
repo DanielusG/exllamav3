@@ -107,7 +107,7 @@ SERVER_DEFAULT = "~/Desktop/exllamav3-openai-server"
 # The paths of the MoE layers that are not bit-reproducible run to run, read on 1.6.2 (the three
 # files are the same in 1.6.3, but for a comment in modules/block_sparse_mlp.py):
 #   - the streamed prefill's fused tier calls exl3_moe without the slot scratch (arrival order of
-#     the atomics; model/moe_cpu_host.py, _submit_prefill_streamed): EXL3_MOE_STREAM_FUSED_T=0
+#     the atomics; model/moe_cpu_host.py, _prepare_prefill_streamed + finish_prefill since 1.7.1): EXL3_MOE_STREAM_FUSED_T=0
 #     sends those experts to the tiers below;
 #   - the batched reconstruct tier adds with one atomic index_add_ over the slab unless
 #     EXL3_MOE_RECON_DET (modules/moe_batch_recon.py: its default follows EXL3_MOE_FUSED_DET with

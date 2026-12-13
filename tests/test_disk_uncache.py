@@ -6,10 +6,17 @@ over a stand-in for the CPU page tier whose slots are host buffers of random byt
 tests/test_tail_checkpoint.py (whose loader this file uses: without the compiled extension the sources under
 test are loaded on their own, with the rest of the package stubbed).
 
+Since 1.7.4 upstream has background write-behind of its own (EXL3_DISK_CACHE_BG_IO, on by default: the writer
+thread at low CPU and I/O priority, its writes paced with sync_file_range windows and DONTNEED advice). With the
+fork's switch on, the files it covers are written unpaced and then synced and dropped whole; the thread's
+priority stays BG_IO's. The tests about the switch alone run with upstream's default (production's combination);
+those about what upstream does with the switch off say which BG_IO they run with.
+
 What is checked: off by default, and then not one call more than upstream; with the switch on, a page file
 and a checkpoint file are synced and dropped once complete and before the rename publishes them, a page
-image and a checkpoint read back are dropped after the read, without a sync, and still verified; errors of
-the sync and of the advice are swallowed; a platform without posix_fadvise (Windows) or without fdatasync;
+image and a checkpoint read back are dropped after the read, without a sync, and still verified; a failed
+sync fails the write (nothing published, the write error handled as any other), errors of the advice are
+swallowed; a platform without posix_fadvise (Windows) or without fdatasync;
 tensor-parallel transfers left alone; and, on a file system where the kernel drops pages on advice (not
 tmpfs: set EXL3_TEST_DISK_DIR to an existing directory on a real disk), that nothing of the files is left in
 the page cache.
@@ -23,6 +30,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import types
 
 import pytest
@@ -37,6 +45,7 @@ REC = TC.REC
 PAGE = TC.PAGE
 SLAB = 16 * 4096
 ENV = "EXL3_DISK_CACHE_UNCACHE"
+BG_IO_ENV = "EXL3_DISK_CACHE_BG_IO"
 
 
 # --------------------------------------------------------------------------------------------
@@ -180,7 +189,15 @@ def test_the_switch_is_off_by_default_and_read_when_the_tier_is_made(tmp_path, m
         disk.close()
 
 
-def test_with_the_switch_off_no_call_is_made(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bg_io", ["0", None])
+def test_with_the_switch_off_no_call_is_made(tmp_path, monkeypatch, bg_io):
+    """Upstream's calls only. With BG_IO off: the two renames that publish the files. With upstream's
+    default: its paced writes' advice on the files written (one per write call: the page's image, each tensor of
+    the checkpoint), never a sync, nothing on a read"""
+    if bg_io is None:
+        monkeypatch.delenv(BG_IO_ENV, raising = False)
+    else:
+        monkeypatch.setenv(BG_IO_ENV, bg_io)
     calls = Calls(monkeypatch)
     disk = open_disk(tmp_path, monkeypatch, on = False)
     try:
@@ -189,12 +206,21 @@ def test_with_the_switch_off_no_call_is_made(tmp_path, monkeypatch):
         assert disk.write_state(key(0), stash)
         disk.flush()
         assert disk.has_page(key(0)) and key(0) in disk.states
+        written = list(calls.log)
         slab = torch.zeros(SLAB, dtype = torch.uint8)
         assert disk.read_page_into(key(0), slab) is not None
         assert torch.equal(slab, disk.cpu_tier.slabs[0])
         assert same_stash(disk.read_state(key(0)), stash)
-        # Upstream's calls only: the two renames that publish the files
-        assert file_calls(calls) == ["replace", "replace"]
+        assert calls.log == written, "a read made a call"
+        if bg_io == "0":
+            assert file_calls(calls) == ["replace", "replace"]
+        else:
+            page = os.stat(disk._page_path(key(0))).st_ino
+            state = os.stat(disk._state_path(key(0))).st_ino
+            assert calls.names(page) == ["posix_fadvise", "replace"]
+            assert calls.names(state) == ["posix_fadvise"] * 2 + ["replace"]
+            assert all(e["args"] == (0, 0, os.POSIX_FADV_DONTNEED) for e in calls.entries("posix_fadvise"))
+            assert "fdatasync" not in calls.names() and "fsync" not in calls.names()
         assert disk.uncache_stats == {"writes": 0, "reads": 0, "sync_s": 0.0, "errors": 0}
     finally:
         disk.close()
@@ -300,9 +326,63 @@ def test_a_damaged_page_still_fails_its_checksum(tmp_path, monkeypatch):
         disk.close()
 
 
-@pytest.mark.parametrize("fail", [{"fdatasync": 5}, {"posix_fadvise": 22}, {"fdatasync": 28, "posix_fadvise": 22}])
-def test_errors_of_the_sync_and_of_the_advice_are_swallowed(tmp_path, monkeypatch, caplog, fail):
-    calls = Calls(monkeypatch, fail = fail)
+def _tmp_files(disk):
+    out = []
+    for base in (disk.pages_dir, disk.states_dir):
+        for dirpath, _, names in os.walk(base):
+            out += [n for n in names if n.endswith(disk._tmp_suffix)]
+    return out
+
+
+@pytest.mark.parametrize("err", [5, 28])
+@pytest.mark.parametrize("kind", ["page", "state"])
+def test_a_failed_sync_fails_the_write_and_publishes_nothing(tmp_path, monkeypatch, caplog, kind, err):
+    """A sync that fails (EIO, ENOSPC) fails the write: the temporary file is removed, nothing is published,
+    the index holds nothing of it, the failure is a write error (a full disk pauses the writes for a time, as
+    for any other write error) and not a page cache error; the data might not be on the drive, and a checkpoint
+    file has no checksum to find that out on read. What is on disk already still restores"""
+    calls = Calls(monkeypatch)
+    disk = open_disk(tmp_path, monkeypatch, on = True)
+    stash = make_stash(PAGE)
+    try:
+        write_page(disk, 0)
+        disk.flush()
+        assert disk.has_page(key(0))
+        calls.fail = {"fdatasync": err}
+        with caplog.at_level(logging.WARNING):
+            if kind == "page":
+                write_page(disk, 1)
+            else:
+                assert disk.write_state(key(0), stash)
+            disk.flush()
+        if kind == "page":
+            assert not disk.has_page(key(1)) and not os.path.exists(disk._page_path(key(1)))
+            assert key(1) not in disk.pending_pages
+        else:
+            assert key(0) not in disk.states and not disk.pending_states
+            assert not os.path.exists(disk._state_path(key(0)))
+        assert _tmp_files(disk) == []
+        # the failed write's file was synced (and failed), never advised nor renamed
+        failed = calls.entries("fdatasync")[-1]["ino"]
+        assert calls.names(failed) == ["fdatasync"]
+        assert disk.metrics["write_errors"] == 1
+        assert disk.uncache_stats["errors"] == 0 and disk.uncache_stats["writes"] == 1
+        assert not any("page cache not dropped" in r.getMessage() for r in caplog.records)
+        if err == 28:
+            assert disk._space_pause_until > 0, "a full disk pauses the writes"
+        else:
+            assert not disk.write_disabled
+        # restores of what was there before go on
+        slab = torch.zeros(SLAB, dtype = torch.uint8)
+        assert disk.read_page_into(key(0), slab) is not None and torch.equal(slab, disk.cpu_tier.slabs[0])
+    finally:
+        disk.close()
+
+
+def test_errors_of_the_advice_are_swallowed(tmp_path, monkeypatch, caplog):
+    """An advice that fails, after a write (synced by then) or after a read: counted, logged once, the file
+    published and read as without the switch"""
+    calls = Calls(monkeypatch, fail = {"posix_fadvise": 22})
     disk = open_disk(tmp_path, monkeypatch, on = True)
     stash = make_stash(PAGE)
     try:
@@ -317,14 +397,12 @@ def test_errors_of_the_sync_and_of_the_advice_are_swallowed(tmp_path, monkeypatc
             slab = torch.zeros(SLAB, dtype = torch.uint8)
             assert disk.read_page_into(key(1), slab) is not None and torch.equal(slab, disk.cpu_tier.slabs[1])
             assert same_stash(disk.read_state(key(1)), stash)
-        failed_reads = 2 if "posix_fadvise" in fail else 0
-        assert disk.uncache_stats["errors"] == 3 + failed_reads
-        assert disk.uncache_stats["writes"] == 0 and disk.uncache_stats["reads"] == 2 - failed_reads
+        # three writes synced, each advice failed; two reads, each advice failed
+        assert calls.names().count("fdatasync") == 3
+        assert disk.uncache_stats["errors"] == 5
+        assert disk.uncache_stats["writes"] == 0 and disk.uncache_stats["reads"] == 0
         warnings = [r for r in caplog.records if "page cache not dropped" in r.getMessage()]
         assert len(warnings) == 1, "a failure is logged once, then counted"
-        # A failed sync is not followed by the advice
-        if "fdatasync" in fail:
-            assert "posix_fadvise" not in [n for n in calls.names() if n != "replace"][:3]
     finally:
         disk.close()
 
@@ -366,10 +444,16 @@ def test_without_fdatasync_fsync_takes_its_place(tmp_path, monkeypatch):
         disk.close()
 
 
-def test_tensor_parallel_transfers_are_left_alone(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bg_io", ["0", None])
+def test_tensor_parallel_transfers_are_left_alone(tmp_path, monkeypatch, bg_io):
     """With a tensor-parallel group the ranks write and read their parts of the same file (np.memmap): the
-    main process's part is written and read as upstream does. A group with no ranks runs the TP paths
-    in this process (the markers are all there at once)"""
+    main process's part is written and read as upstream does (with upstream's default BG_IO, its paced write:
+    the advice, no sync). A group with no ranks runs the TP paths in this process (the markers are all there
+    at once)"""
+    if bg_io is None:
+        monkeypatch.delenv(BG_IO_ENV, raising = False)
+    else:
+        monkeypatch.setenv(BG_IO_ENV, bg_io)
     model = types.SimpleNamespace(active_devices = [], loaded_tp = True,
                                   tp_worker_dispatch_wait_multi = lambda devices, fn, args, per = None: [],
                                   tp_dispatch_all = lambda fn, args: None)
@@ -379,6 +463,9 @@ def test_tensor_parallel_transfers_are_left_alone(tmp_path, monkeypatch):
         write_page(disk, 0)
         disk.flush()
         assert disk.has_page(key(0))
+        tp_page = os.stat(disk._page_path(key(0))).st_ino
+        assert calls.names(tp_page) == (["replace"] if bg_io == "0" else ["posix_fadvise", "replace"])
+        tp_calls = hygiene_calls(calls)
         slab = torch.zeros(SLAB, dtype = torch.uint8)
         assert disk.read_page_into(key(0), slab) is not None and torch.equal(slab, disk.cpu_tier.slabs[0])
         # A checkpoint whose side is tensor-parallel when it is read (written here as a local side)
@@ -386,14 +473,60 @@ def test_tensor_parallel_transfers_are_left_alone(tmp_path, monkeypatch):
         disk.tp_groups = []
         assert disk.write_state(key(0), stash)
         disk.flush()
-        n_written = len(hygiene_calls(calls))
+        n_written = len(hygiene_calls(calls)) - len(tp_calls)
         disk.recurrent_sides["target"] = (model, types.SimpleNamespace())
         back = disk.read_state(key(0))
         assert back is not None and "tp_handle" in back["target"]
         assert n_written == 2, "the local checkpoint write is synced and dropped"
-        assert hygiene_calls(calls) == ["fdatasync", "posix_fadvise"], "a TP page or a TP side's read was touched"
+        assert hygiene_calls(calls) == tp_calls + ["fdatasync", "posix_fadvise"], \
+            "a TP page or a TP side's read was touched"
     finally:
         disk.recurrent_sides.clear()
+        disk.close()
+
+
+@pytest.mark.parametrize("bg_io", ["1", "0"])
+@pytest.mark.parametrize("on", [True, False])
+def test_the_switch_beside_upstream_s_background_writes(tmp_path, monkeypatch, on, bg_io):
+    """1.7.4's EXL3_DISK_CACHE_BG_IO beside the switch. BG_IO sets the writer thread's priority (called on that
+    thread, before its first write) whether the switch is on or not. With the switch on, a page and a
+    checkpoint are written unpaced (no sync_file_range window, no advice of the pacing), then synced and
+    dropped whole before the rename. With it off, upstream's writes: paced with BG_IO on, plain with it off,
+    never a sync"""
+    monkeypatch.setenv(BG_IO_ENV, bg_io)
+    priority = []
+    monkeypatch.setattr(DISK, "_set_writer_bg_priority", lambda: priority.append(threading.current_thread().name))
+    paced = []
+    real_write_bg = DISK._write_bg
+
+    def write_bg(f, file_offset, buf, pace):
+        paced.append(pace)
+        return real_write_bg(f, file_offset, buf, pace)
+    monkeypatch.setattr(DISK, "_write_bg", write_bg)
+    windows = []
+    monkeypatch.setattr(DISK, "_get_sync_file_range",
+                        lambda: (lambda fd, offset, nbytes, flags: windows.append(flags) or 0))
+    calls = Calls(monkeypatch)
+    disk = open_disk(tmp_path, monkeypatch, on = on)
+    try:
+        write_page(disk, 0)
+        stash = make_stash(PAGE)
+        assert disk.write_state(key(0), stash)
+        disk.flush()
+        assert key(0) in disk.states and disk.has_page(key(0))
+        assert priority == (["disk_cache_writer"] if bg_io == "1" else [])
+        # one write call for the page's image, one per tensor of the checkpoint
+        assert paced == [bg_io == "1" and not on] * 3
+        if on:
+            assert windows == []
+            _published_after_sync_and_drop(calls, disk._page_path(key(0)))
+            _published_after_sync_and_drop(calls, disk._state_path(key(0)))
+            assert disk.uncache_stats["writes"] == 2
+        else:
+            assert "fdatasync" not in calls.names() and "fsync" not in calls.names()
+            assert len(windows) == (3 if bg_io == "1" else 0)
+            assert disk.uncache_stats["writes"] == 0
+    finally:
         disk.close()
 
 
@@ -485,7 +618,14 @@ def _drop_all(paths):
 
 @pytest.mark.parametrize("on", [False, True])
 def test_nothing_of_the_files_is_left_in_the_page_cache(real_disk_dir, monkeypatch, on):
+    """The switch on with upstream's default BG_IO (production's combination); the control with the switch and
+    BG_IO off, upstream's plain buffered writes (with BG_IO on, upstream's pacing drops what writeback has
+    finished with by then, which depends on the drive's timing)"""
     libc, d = real_disk_dir
+    if on:
+        monkeypatch.delenv(BG_IO_ENV, raising = False)
+    else:
+        monkeypatch.setenv(BG_IO_ENV, "0")
     disk = open_disk(os.path.join(d, "on" if on else "off"), monkeypatch, on = on, tier = Tier(slots = 4))
     stash = make_stash(PAGE, n = 40000)
     try:

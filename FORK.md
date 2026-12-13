@@ -99,6 +99,135 @@ with production's flags, which turn every switch of this branch on), without the
 1.6.3 before it. Every measure below was made on 1.5.4 or 1.6.2, and where a section says a
 feature has not yet run on this base, that is about its measures and checks.
 
+## The move to 1.7.4 (2026-12-13, branch `flash-next-1.7.4`; not yet run on the cards)
+
+`git merge v1.7.4` (813d9d3f) into `flash-next-1.7.0`: the 208 upstream commits of 1.7.1-1.7.4 (61
+merge commits besides). It runs on turboderp's published **1.7.4** wheel (cu132, torch 2.11, cp312):
+1.7.1-1.7.4 change native code that their Python calls (`ext.rewind_recurrent_layers` among
+them), so the 1.7.0 wheel does not do. With every switch off the branch behaves as upstream v1.7.4,
+but for the two fixes of upstream's code below that have no switch. The disk tier's fingerprint
+covers the library's version, so the first boot opens a new, empty directory whatever the switches;
+the 1.7.0 one keeps its share of the root's budget until removed by hand.
+
+What 1.7.4 brings that matters here:
+- Qwen4Exp's MTP input norm (180bd976): a flat RMS over hc_mult x hidden, as the reference, where
+  1.7.0 (and this fork since 1.6.3) normed each stream. It changes the drafts only.
+- The WIDE coop tile, the default on Blackwell at 3-8 decode rows (under "A routed expert is read
+  once per decode step").
+- Batched QSA decode graphs (38eee31a): the sparse slot serves several sequences, so the server's
+  per-sequence wrapper (`--attn-per-sequence`, rule 22), which acts only on a decline, is inert.
+- The QSA union prefill over a quantized cache (1.7.0's took fp16 only).
+- The CPU split's streamed prefill in two phases around the layer's GPU-resident experts:
+  `begin_prefill` takes the first `num_wslots` weight batches' slots and issues their DMA,
+  `finish_prefill` computes the batches and collects the tail.
+- The hyperconnections' tensor-core mix, and their fold up to 8 decode rows (c7ba8e71).
+- GDN decode fusions, and the rewind in one extension call over every layer (ace41b25).
+- The cache salt (`Job(cache_salt = ...)`, a65b2fa7, bef1a4e0).
+- The disk writer at idle I/O priority with paced writes (`EXL3_DISK_CACHE_BG_IO`, on by default).
+- Raw indexer keys left out of every page image (74d2b9de).
+- QSA K/V in host memory (`EXL3_SPARSE_KV_SYSMEM`, `Cache(sysmem = True)`): opt-in, unused here.
+
+**16 files conflicted** (and `.github/workflows/build.yml`, changed upstream, stays deleted).
+Mechanical: both sides kept; semantic: one side had to change.
+- `doc/env_vars.md` (2 hunks), mechanical: `EXL3_PREFER_FA2` dropped as upstream did,
+  `EXL3_DFLASH2_HOST_CB` where upstream puts it; the fork's ring and uncache entries corrected.
+- `cache/cache.py`, mechanical: the ring's argument beside upstream's `sysmem` and `hot_tokens`.
+- `cache/qsa.py`, mechanical: the same; the sysmem arena takes the ring's shape.
+- `modules/gated_delta_net_fn/gated_delta_rule.py`, mechanical: the gfx10 cast beside `split_at`.
+- `generator/draft_confidence.py` (1), semantic: `estimate_many` over upstream's `estimate()`.
+- `generator/pagetable.py` (5), semantic: `salt_hash` beside `own_ids`; the salt as previous hash.
+- `generator/job.py` (2), semantic: `hash_completed_page` sets the salt, keeps the fork's hash.
+- `generator/disk_cache.py` (2), semantic: upstream's paced writes beside the page-cache hygiene.
+- `modules/attention_fn/qsa_triton.py`, semantic: the ring's form of the fused prep kernel.
+- `modules/attention_fn/bc_attn.py`, semantic: `_configure_qsa` chooses it (a mechanical resolution
+  leaves the fused prep writing out of bounds).
+- `modules/gated_delta_net.py`, semantic: the capture handed to `_forward_chunk`.
+- `model/moe_cpu_host.py`, semantic: the lanes on the two-phase streamed prefill.
+- `modules/block_sparse_mlp_cpu.py`, semantic: a chunk's GPU counts per lane.
+- `modules/block_sparse_mlp.py`, semantic: reads this lane's counts; the forward's guard.
+- `modules/ple.py`, semantic: the fast path stands aside for a capture.
+- `modules/row_table.py`, semantic: upstream's in-flight decode prefetch and warm streak per lane.
+
+`generator/generator.py` (the fork's plus exactly upstream's hunks, plus the exact resume's salt and
+the verify's hot hand-off), `generator/cpu_cache.py` and `cache/recurrent.py` merged by themselves.
+
+**What the merge would have broken without a word**, and what was done:
+- *Two lanes' weight-staging slots* (under the pipeline). A lane other than 0 takes its slots from
+  its card's own rotation (`model/moe_cpu_host.py:2518`): on upstream's shared one the DMA could
+  overwrite weights not yet read. `_stage_lock` covers `_enqueue_stream_batch_dma` (`:2495`; git
+  had taken it without the lock), and `finish_prefill` checks `host_waits()` (`:2926`).
+- *A chunk's GPU counts per lane* (`_split_prefill_gpu_counts`, `block_sparse_mlp_cpu.py:966-977`,
+  read at `block_sparse_mlp.py:1375`): a decode step on lane 0 through the same module reset a
+  chunk's counts between its submit and its tier plan. The prefill weight follows into the unified
+  histogram (under the placement weight).
+- *PLE*: upstream's 1-8 row fast path is not taken with a capture asked (`ple.py:848`).
+- *The QSA ring under the fused prep* (3961417d): every decode step would have written raw keys past
+  the end of the ring's plane (under the ring).
+- *The GDN capture under subdivision* (364196e1): git left it with unbound names (under the
+  checkpoint in pass).
+- *The host fast path under the fold and the state export*: a drafter reading a layer's state would
+  have been handed stale streams (under the host fast path).
+- *The staggered decode under the one-call rewind*: a partial accept would replay the other group's
+  scan inputs (under the staggered decode).
+- *The salt beside content hashing.* Upstream mixes a 16-byte digest into a chain's first page
+  through a third argument of `tensor_hash_checksum`; the fork passes it as that page's previous
+  hash, byte for byte the same input, so every hash function keeps its `(ids, prev_hash)` form, which
+  the server's tracker guard asserts of `content_hash_checksum` (under content-addressed pages).
+  Without a salt the hashes are 1.7.0's.
+- *The salt and the exact resume.* A state on a sequence's first page is found by its tokens alone:
+  another tenant's job could have resumed from it. It now carries its job's digest, and `keep` and
+  `find` match it (under the exact resume).
+
+Left as it was: the shared expert's aux stream. It serves only `run_bszN` / `run_bszN_routed` (at
+most 32 rows), lanes 1 and 2 issue chunks of 33 rows or more (`SIDE_MIN_TOKENS`), the staggered
+decode issues from the generator's thread, and both bindings hold the GIL, so a card's fork-to-join
+window is enqueued in one piece; what another thread launches
+into it without the GIL does not use the per-device lock buffer. It rests on both;
+`EXL3_MOE_SHARED_STREAM=0` turns it off.
+
+**Found by the review of the merged tree:**
+- *A layer that raises between its CPU split's submit and its collect stranded worker slots*
+  (upstream's since c5cc9620; stock 1.7.4 has it). An exception between `begin_prefill`, which
+  publishes the CPU tail before the GPU-resident tiers, and `finish_prefill` (a VRAM OOM, an
+  interrupt) left the tail's consumed flags unwritten, and the next job on those slots, on any lane,
+  waited for ever; a decode layer's fused job had the same gap. `BlockSparseMLP.forward` now guards
+  its body (`_forward_body`, `block_sparse_mlp.py:1157`): on any `BaseException`, `cpu_split_drain`
+  completes what the lane's submit left (held per lane, `_split_hold`): `abandon_prefill` releases
+  the tail and records the weight slots' consumed events, `abandon_fused`, `abandon_issue`.
+  `finish_prefill`, `_issue_jobs`, `_collect_compute` and begin's prefetch release what they issued
+  when they raise. A release waits for the worker's done flag and writes the consumed flag on the
+  collect's stream, nothing read back. Cost on success: two thread-local reads and an attribute store
+  per split layer and pass.
+- *A demotion waits for the arena's DMAs in flight* (upstream's case only: promote-on-miss is off in
+  production and lanes refuse it): the promotion stream, which `demote_expert` writes the arena on,
+  waits on each card's copy stream that took a streamed batch since the last wait (`dma_n`).
+- Three bugs older than the merge: an exact resume into a page another live job holds complete (F6,
+  under the exact resume); a short chunk after an exact resume losing its in-pass checkpoint (F3,
+  under the checkpoint in pass); a failed `fdatasync` publishing an unverified file (F1, under the
+  page-cache hygiene).
+- The salt in the exact resume's `find` and `keep` (F4, under the exact resume).
+
+Tests, on the development machine without a GPU (2026-12-13), after the fix round: the fork's own
+(`python -m pytest --noconftest tests/test_*.py`, `EXL3_TEST_DISK_DIR` on btrfs) 803 passed, 47
+skipped (CUDA and Triton only); 754 passed and 35 skipped on flash-next-1.7.0 in the same
+environment. With Triton 3.6's interpreter, `tests/test_qsa_raw_tail.py` 42 passed and 1 xfail
+(the eager ring pool update's token-order sum, open since 1.6.9). New tests:
+`tests/test_fork_cache_salt.py`, the lane-slot rotation and the drain in
+`tests/test_moe_host_lanes.py`, the short-chunk capture in `tests/test_recurrent_capture.py`, the
+shared-page refusal in `tests/test_exact_resume.py` and the failed sync in
+`tests/test_disk_uncache.py`; each fails without its fix. Seven adversarial reviews of the merged
+tree (page identity, decode, prefill, recurrent state, MTP, QSA, tiers) and one of the drain fix.
+The server's suite (branch `upgrade-1.7.4`) passes on a harness of this tree, stubbed and real.
+Upstream's own tests in `tests/*/` build the extension and were not run.
+
+What only the cards can confirm: the WIDE tile's outputs against 1.7.0's; the MTP norm's effect on
+acceptance; the ring's fused prep (compared in Triton's interpreter and by its sm_120 instructions
+only), and its eager pool update's token-order sum against the full plane's tree (open since 1.6.9);
+the shared expert's aux stream beside the lanes; the main model's CPU worker kept hot after a verify;
+the extra GDN call of a short chunk across a boundary (a few ms a turn, estimated); the writer's
+syncs at idle I/O priority, which lengthen flushes, `close()` and the server's graceful stop. Then
+the exact check and production.
+
 ## The move to 1.7.0 (2026-12-05, branch `flash-next-1.7.0`; not yet run on the cards)
 
 `git merge v1.7.0` (56e52987) into `flash-next-1.6.9`: the 15 upstream commits between the two
@@ -422,6 +551,12 @@ the first chunk of a request fails where it is planned, before any pass) failed 
 was made again and completed. A real chunk failing or cancelled after its plan has not been seen
 with the fix yet.
 
+**Since 1.7.4:** upstream's revert collision in `sub_ref` (a reverted page whose hash is taken goes
+back with a random hash, and now also `kv_position = 0`, `salt_hash = None`) merged untouched. It
+acts where `forget_revert` does not: `forget_revert` clears `can_revert` on the pages a chunk writes,
+so those never revert. `backup` and `revert` carry the cache salt. `tests/test_page_revert.py` is
+unchanged and passes.
+
 ### Staggered decode (`Generator(stagger_decode = True)`, `EXL3_STAGGER_DECODE=1`)
 
 With the layers split over two cards a regular decode step keeps one card idle at a time. With
@@ -546,6 +681,19 @@ loads the sources it tests on their own).
 
 The bench of the v1.5.4 branches (`experiments/stagger_bench.py`, `tests/test_stagger_bench.py`)
 is not on this branch.
+
+**Since 1.7.4: the rewind's address record follows the held scan inputs.** Upstream's ace41b25
+rewinds every GDN layer in one extension call (`ext.rewind_recurrent_layers`) from a record of each
+layer's buffer addresses, `GDNLayerState.rewind_layer()`, built at the first rewind and kept until the
+state is reallocated; it replaces `replay_job`, which read `spec_conv`, `spec_beta` and `spec_g` at
+each rewind. A record kept from the live buffers ignores `_stagger_sample`'s swap to the held copies,
+so the rewind of a partial accept would replay the other group's inputs: a wrong recurrent state on
+the first card's layers, silently. The record is now kept per set of staging buffers, matched by
+identity, at most two: the current set's and the one built last before it (a lookup that finds its
+record does not reorder them). The live set and the held set both stay; a third set, after
+`_stagger_spec` is rebuilt, drops the older record, which is rebuilt if asked for again. Built once
+per set, it costs what upstream's costs per step. `test_the_library_still_stages_what_the_hold_copies`
+reads `rewind_layer` in place of `replay_job` (the three buffers' addresses and the identity key).
 
 ### Prompt ingestion beside the decode (`Generator(prefill_thread = True)`, `EXL3_PREFILL_THREAD=1`)
 
@@ -890,8 +1038,8 @@ earlier behaviour, for telling the two apart.
 
 - *Two lanes on the streamed prefill path.* With one lane of prompt chunks the streamed path had
   one user at a time (previous section); with two, each card's lane streams its layers' hot
-  experts while the other does. They share the rotation of the weight-staging slots (`ws`), the
-  sequence number (`wseq`), the stage ring and each slot's pinned side and stage flags; what is
+  experts while the other does. They share the rotation of the weight-staging slots (`ws`; up to
+  1.7.0, below), the sequence number (`wseq`), the stage ring and each slot's pinned side and stage flags; what is
   per device (the VRAM slots, their `wready_ev` / `wconsumed_ev`, `wslot_used`, the copy
   stream) has one lane on it, because each lane's layers are on one card and an MTP head with
   split experts has a host of its own. Under `_stage_lock`: the slot and its sequence number,
@@ -1018,6 +1166,19 @@ without the compiled extension.
 
 The bench of the v1.5.4 branches (`experiments/prefill_bench.py`, its phase `pipe`) is not on
 this branch.
+
+**Since 1.7.4:** the rotation of the weight-staging slots is shared by lane 0 only (upstream's).
+A lane other than 0 takes its slots from its card's own rotation (`st["next_wslot"]`,
+`model/moe_cpu_host.py:2518`): on the shared one, the other lane's takes between two of this lane's
+could hand it one of its own slots still in flight, whose `wconsumed_ev` is then an older tenant's,
+and the DMA overwrites weights not yet read. `_stage_lock` covers 1.7.4's
+`_enqueue_stream_batch_dma` (`:2495`): the slot, the sequence number, the stage job, and the copy
+with its flag wait and write. Every copy waits only on lower sequence numbers already enqueued or on
+recorded events, so neither lane waits on the other's thread (simulation, pinned and staged). In
+`tests/test_moe_host_lanes.py`, with a thread switch forced before every take,
+`test_a_lane_never_takes_a_slot_of_its_own_still_in_flight` finds no expert reading another's
+weights, and `test_the_shared_rotation_would_overwrite_a_slot_in_flight` finds them on the shared
+rotation.
 
 ### A checkpoint that follows the answer (`Generator(recurrent_tail_checkpoint = True)`, `EXL3_TAIL_CHECKPOINT=1`)
 
@@ -1183,8 +1344,9 @@ checkpoint taken this way differs from upstream's as two cuts of a prompt differ
 
 A capture that a recurrent layer did not take (`RecurrentCapture.complete`) is not stashed: the next
 turn resumes from an earlier checkpoint, as when the checkpoint cache has let this one go
-(`recurrent_capture_stats["incomplete"]`, one warning). It does not happen with the layers above,
-whose chunked scans run for any pass of a page or more.
+(`recurrent_capture_stats["incomplete"]`, one warning). With the layers above it does not happen
+for a pass of a page or more; a GDN layer's shorter pass across the boundary, which follows an exact
+resume, lost it up to 1.7.0 ("A short chunk across the boundary keeps its checkpoint", below).
 
 When it applies (`Job.can_capture_recurrent`, `Generator._capture_unavailable`): a job of one
 sequence without embeddings (an image span moves the chunk's ends); every recurrent module of the
@@ -1193,7 +1355,7 @@ upstream's cut, and the generator names the classes when it is made); no recurre
 draft side (an MTP head has none); no tensor parallelism (the states live in the rank processes).
 The generator's line at creation says `on` or why not; `gen.recurrent_checkpoint_in_pass` is read
 for every chunk, so it can be switched while jobs run. GDN's fused graph step (`bc_split`) is not
-taken by a pass with a capture (never the case: such a pass is longer than a page).
+taken by a pass with a capture (after an exact resume such a pass can be shorter than a page).
 
 **With the other fork features.** On the prefill thread and in the pipeline the copies are made on
 the thread that issues the layer, in the stream order of its passes; the record runs after the
@@ -1279,6 +1441,60 @@ of real traffic (46 requests, mostly one session, none beside another job): no e
 median ingestion of a turn alone 1.42 s against 1.80 s the week before for 257-1024 new tokens, 2.90
 against 3.31 s for 1025-4096, unchanged below 256 and above 4096; the next turns resumed from the
 captured checkpoint at the previous prompt's last page.
+
+**Since 1.7.4: the capture with upstream's subdivision.** Upstream subdivides a pass longer than
+`EXL3_PREFILL_SUB_CHUNK` (4096 rows by default) in every module; in GDN, 364196e1 moves the pass into
+`GatedDeltaNet._forward_chunk`, called once per sub-chunk with the recurrent state carried between
+calls. Git's merge left the fork's capture there with unbound names. `forward` now resolves the
+capture once and passes `rsl`, `cap`, `cap_end` and the state rows (`cap_rows`) to each call:
+- a capture inside the pass (0 < offset < seqlen) cuts the sub-chunk ranges at `cap.offset`, so the
+  state at the offset is one sub-chunk's end state, which that call takes as its end capture;
+- a capture at the pass's end (`wants_end`) goes to the last sub-chunk's call;
+- without subdivision (4096 rows or fewer, production's chunk) a single call takes everything, as on
+  1.7.0.
+
+Inside a call the scan split stays the fork's (`_chunked_scan`'s `split_at` / `on_split`), beside
+upstream's fp16 cast for gfx10. Subdivision only changes the chunking of the scan: the captured state
+is the state at the same token either way. The tests' stub package has `util.backend` (`gfx_arch`),
+which 1.7.4's `_chunked_scan` imports (in `tests/test_page_revert.py`, whose stubs
+`tests/test_recurrent_capture.py` shares).
+
+**A short chunk across the boundary keeps its checkpoint** (F3 of the review of the 1.7.4 merge; a
+fix with no switch of its own, older than the move, live in production with the exact resume and
+this switch both on). The job asks for a copy at the prompt's last page boundary for any chunk that
+crosses it, whatever its length (`RecurrentCapture(last_page_b - prefill_start, ...)`). GatedDeltaNet
+took it only with the boundary at least `conv_kernel_size` tokens into the pass (the window read off
+the pass's inputs, `conv_window`), and from the chunked scan (`on_split`), which runs only for passes
+of `num_v_heads` tokens or more (48 on Flash-Next); a shorter pass runs the recurrent kernel, with no
+stop at the boundary. The exact resume starts the next turn's prefill inside a page, so its 20 to 40
+new tokens are one short chunk; across a page boundary the layer took no copy (one "!!" line,
+`incomplete` counted) and there was no checkpoint there, so a later resume from it (the end state
+evicted, another branch of the conversation) read the page again.
+
+Now `GatedDeltaNet.forward` sends such a capture (`seqlen < num_v_heads` or `offset <
+conv_kernel_size`) through its sub-chunk loop with one cut, at the boundary: two `_forward_chunk`
+calls, the first one's end state and conv window copied as a capture at a pass's end is (`cap_end`).
+The conv kernel reads the slot's window followed by the call's inputs, as for any pass, so for a
+boundary less than `conv_kernel_size` in, the window holds the slot's earlier inputs, which a window
+read off the pass's inputs could not. `job.py` is unchanged.
+- Cost: one more call of the layer's torch path (projections, conv, scan, norm, output projection)
+  on every GDN layer, for the turn's one short chunk across a boundary: a few ms a turn on
+  Flash-Next, estimated, not measured. Such a chunk does not take the fused decode path either.
+  Nothing changes for chunks of `num_v_heads` tokens or more with the boundary `conv_kernel_size` or
+  more in, which is every prompt chunk without the exact resume.
+- Numbers: the tokens after the boundary are scanned from the state the first call stored; with an
+  fp16 pool it is rounded there, as when the switch is off and the chunk ends at the boundary. With an
+  fp32 pool (production's) the stand-in's arithmetic is unchanged; the real kernels may take another
+  path for the rest of the chunk (recurrent against chunked), within the kernels' own differences.
+- Tests (`tests/test_recurrent_capture.py`):
+  `test_gated_delta_net_takes_a_capture_in_a_short_pass_as_a_pass_ending_there_leaves` runs the
+  library's `forward` and `_forward_chunk` on CPU, the kernels in torch, at (21, 6), (21, 2), (60, 2)
+  and (200, 128) tokens and offset with fp16 and fp32 pools: the copy is the pool row and window a
+  pass of `offset` tokens leaves, bit for bit, the window holds the slot's earlier inputs below
+  `conv_kernel_size`, and the rest of the pass is checked; it fails on the old rule in the three short
+  or early cases. `test_a_short_chunk_after_an_exact_resume_checkpoints_the_last_page`, the
+  reviewers' scenario (a first turn ending 6 tokens before a boundary, then 20 new tokens): the
+  checkpoint at the boundary holds the state after the tokens before it, and the capture is complete.
 
 ### The next turn resumed at the exact end of the previous one (`Generator(recurrent_exact_resume = True)`, `EXL3_RECURRENT_EXACT_RESUME=1`)
 
@@ -1419,6 +1635,42 @@ the prefill thread, with two chunks in flight. Against the regular resume within
 the child's run environment, which did not carry the new step, fixed in 022bae5a; there the regular-resume
 row was 0.585 against a meter of 0.582, 2 top-1 changed, within the noise by the check's rule.) In
 production since 14:01 with ten states.
+
+**Since 1.7.4: no resume into a page another job holds** (F6 of the review of the 1.7.4 merge, older
+than the move). The page table takes an exact resume when it resumes exactly the pages before the
+partial one (`cached_pages == exact.p`); `ExactResume.resume` then copies the bank's partial page into
+the sequence's page at `exact.p` and sets its `kv_position` to the state's `n`. That page can be one
+another live job holds complete, found by its hash: a conversation's next turn resumes from the state
+and goes on past the end, completing the page; a third prompt shares that page with it, differs
+further on and finds no checkpoint covering the page, so the page table caps it at the page, where
+the state is. With two references the copy overwrote the other job's complete page with the bank's
+unfinished one (on Flash-Next the QSA layer's pooled block of the page with it) and moved the page's
+position back under the other job. `Sequence.allocate_pages` (`generator/pagetable.py`) now takes the
+exact resume only when the page at `exact.p` has one reference, this allocation's; otherwise it
+records `Sequence.exact_missed = "shared"` and the resume is the regular one, from the checkpoint at
+or below the page, whose replay writes the shared page with the same tokens (as upstream does with
+every page past its resume point), counted as `exact_resume_stats["missed"]["shared"]`. A page of
+the job's own (a unique page, or a cached page no one else holds) is resumed into as before.
+`tests/test_exact_resume.py::test_no_exact_resume_into_a_page_another_live_job_holds_complete`, the
+reviewer's scenario, fails on the sources before the fix: the third job takes the regular resume, the
+second job's page keeps `kv_position` 256 and its K/V in both caches, the third job's state and K/V
+are its prompt's, the page table validates.
+
+**Since 1.7.4: the cache salt.** A state kept on a sequence's first page (a prompt that ends inside
+it) is found by its tokens alone, with no previous hash to carry upstream's salt, so another tenant's
+job could have resumed from it, K/V and recurrent state. `ExactState.salt_hash` holds the job's
+digest (None without a salt): `keep` sets it and replaces only a state of the same salt, `find` skips
+states of another salt than the sequence's (`Sequence.salt_hash`) and counts nothing for them. A state
+past the first page is found by the hash of the page before it, a salted chain. The first version
+(F4 of the review) stamped the state in `Generator._exact_keep` and refused it in
+`Job.allocate_pages` after `find` had chosen it: `find` returned the longest match whatever its salt,
+so a shorter state of the job's own salt behind it was never found, and `keep` replaced another
+salt's state with the same tokens. `_exact_keep` still sets the digest after `keep`: redundant, it
+can go. Without salts nothing changes. `tests/test_fork_cache_salt.py`: a first-page state resumed
+only with its salt (and, as the control, by an unsalted job without its stamp); a shorter state of
+the job's own salt behind a longer one of another; one first turn under two salts leaving two
+states, each resumed by its own salt, while the same end under one salt still replaces; nothing
+counted across salts; a state past the first page following its salted chain.
 
 ### Backfilling behind a job passed over max_skips times (`Generator(admission_backfill = True)`, `EXL3_ADMISSION_BACKFILL=1`)
 
@@ -1616,6 +1868,11 @@ with every selection counted as a decode-size one; promote-on-miss; the saved pr
 when 1.6.3's periodic save comes from a lane or beside a chunk under way; load and unload).
 Marked `nogpu`; run with `--noconftest` without the compiled extension.
 
+**Since 1.7.4:** in 1.7.4's unified histogram the prefill branch translates with
+`_split_translate(..., prefill = True)` (`modules/block_sparse_mlp_cpu.py:763`): the hits go where
+`_split_hist_apart` says, and the histogram counts the translated slot ids. A chunk's GPU counts are
+kept per lane (the move to 1.7.4, above).
+
 ### Page-cache hygiene in the disk tier (`EXL3_DISK_CACHE_UNCACHE=1`)
 
 Off by default; with it off the tier makes upstream's system calls and not one more. For 1.6.x's
@@ -1666,18 +1923,19 @@ window for pages, and for checkpoints, which have no checksum. The rename itself
 (no `fsync` of the directory): after a power loss a file can be missing, which the reconcile of
 the index at open already handles.
 
-**Errors and platforms.** An `OSError` of the sync or of the advice is counted
-(`uncache_stats["errors"]`), logged once, and the file is published as without the switch;
-upstream does not sync, so it would not have seen the error either. Making a failed sync a write
-failure (temporary file removed, page not published, `_write_failed`'s pause or disable) would be
-the stricter choice; not taken, to keep the switch to page-cache hygiene. A write error of the
+**Errors and platforms.** Up to 1.7.0 an `OSError` of the sync or of the advice was counted
+(`uncache_stats["errors"]`), logged once, and the file published as without the switch (upstream
+does not sync, so it would not have seen the error either); making a failed sync a write failure
+was the stricter choice, not taken. Since the move to 1.7.4 a failed sync fails the write (below);
+an error of the advice is still counted, logged once, and the file kept. A write error of the
 flush of Python's buffer before the sync is raised, as the close would raise it without the
 switch. Without `os.posix_fadvise` (Windows, macOS) nothing is done (a warning when the tier is
 made); without `os.fdatasync`, `os.fsync` takes its place.
 
 - The switch is read when the tier is made; `DiskPageCache.uncache` can be changed at run time.
   `DiskPageCache.uncache_stats`: files synced and dropped after a write (`writes`), dropped after
-  a read (`reads`), seconds in the sync on the writer thread (`sync_s`), `errors`.
+  a read (`reads`), seconds in the sync on the writer thread (`sync_s`), `errors` (since 1.7.4
+  errors of the advice only: a failed sync is a write error, `metrics["write_errors"]`).
 - Not covered: tensor-parallel transfers. The ranks write and read their chunks of the file
   through `np.memmap` (`model_tp_fn.DiskRankWorker`); a write is already `msync`ed there
   (`mm.flush()`), so the advice after the mapping is gone is all the rank side would need, and
@@ -1742,13 +2000,57 @@ thread, reader pool and index, over a stand-in for the CPU tier with random slot
 and then no call of the four (only the two renames); with the switch on, for a page and for a
 checkpoint, a sync of the complete file through the descriptor that wrote it, then the advice on
 the whole file, then the rename, in that order and nothing else; a read dropped without a sync,
-bit-exact, the checksum still in force; errors of either call swallowed and logged once;
-without `posix_fadvise` nothing, without `fdatasync` `fsync`; a tensor-parallel group's page and
-a checkpoint's tensor-parallel side left alone. The residency test (`mincore` on the files) runs
+bit-exact, the checksum still in force; errors of either call swallowed and logged once (up to
+1.7.0: below); without `posix_fadvise` nothing, without `fdatasync` `fsync`; a tensor-parallel
+group's page and a checkpoint's tensor-parallel side left alone. The residency test (`mincore` on the files) runs
 where the advice drops pages: on tmpfs it skips, so set `EXL3_TEST_DISK_DIR` to an existing
 directory on a real disk (a subdirectory is made there and removed). Upstream's own
 `tests/cache/test_disk_cache.py` needs CUDA (`CPUPageCache` asserts CUDA cache tensors).
 Marked `nogpu`; run with `--noconftest` without the compiled extension.
+
+**Since 1.7.4: beside upstream's background writes.** Upstream's writer thread does write-behind of
+its own (ed57c084, b1db9876, 2d476039), behind `EXL3_DISK_CACHE_BG_IO` (on by default):
+`_set_writer_bg_priority`, called on the writer thread when it starts, sets nice 19 and the idle I/O
+class (`ioprio_set`, lowest best-effort if refused), on Linux for the calling thread only; `_write_bg`
+paces a write, `sync_file_range(WRITE)` per 4 MiB window with a wait for the window before, then
+`POSIX_FADV_DONTNEED`. That advice cannot drop pages still dirty or under writeback, so a page file
+(one window at our sizes) and each tensor of a checkpoint mostly stay in the page cache: the case
+this switch exists for. The two meet in `_do_write_page` and `_do_write_state`. With the switch on, a
+file it covers (no tensor-parallel side) is written unpaced (`_write_bg(..., pace = False)`), then
+synced and dropped whole (`_uncache_file`) before the rename: pacing before a sync of the whole file
+would only add system calls. With it off, and for tensor-parallel files, upstream's write as it is.
+`BG_IO` keeps its meaning either way, the writer thread's priority, which with the switch on also
+covers the sync.
+- The cost to watch: the syncs run at idle I/O priority. On a scheduler that honours it (BFQ,
+  mq-deadline; `none`, the usual NVMe default, does not) foreground reads hold them back, so the pages
+  queued for the disk stay queued longer: `CPUPageCache` slots stay busy, `flush_cache_to_disk(wait =
+  True)` and `close()` wait longer, and so does the server's graceful stop on `disk_flush_pending`.
+  `EXL3_DISK_CACHE_BG_IO=0` gives the thread its normal priority back.
+- Tests: the switch's own run with upstream's default `BG_IO`, production's combination; with the
+  switch off, upstream's calls with `BG_IO=0` (the two renames) and with its default (the pacing's
+  advice, one per write call, never a sync, nothing on a read); tensor-parallel files as upstream with
+  both values; the residency control with both off.
+  `test_the_switch_beside_upstream_s_background_writes`, for the switch and `BG_IO` each on and off:
+  the priority set on `disk_cache_writer` exactly when `BG_IO` is on, a write paced exactly with
+  `BG_IO` on and the switch off, and with the switch on no `sync_file_range` window and each file
+  synced and dropped whole before its rename.
+
+**Since 1.7.4: a failed sync fails the write** (F1 of the review of the 1.7.4 merge, older than the
+move). After a failed `fdatasync` the data may not be on the drive, the kernel may have marked the
+pages clean all the same, and a checkpoint file has no checksum that would find that on read. A
+failed sync is now raised to the writer loop, as a write error of the flush already was, and
+`_write_failed` handles it as any other write error: it removes the temporary file (nothing published
+or indexed), releases the reservation (the CPU tier's slot or the stash buffer goes back), pauses the
+writes for 60 s on a full disk (`ENOSPC`, `EDQUOT`), and otherwise counts the failure toward
+disabling them (three in a row, or a read-only file system). Errors of the advice, after a write
+(synced by then) or after a read, stay counted in `uncache_stats["errors"]`, logged once, and the
+file is kept. `doc/env_vars.md` says the same. Tests:
+`test_a_failed_sync_fails_the_write_and_publishes_nothing` (a page and a checkpoint, `EIO` and
+`ENOSPC`: nothing published, no temporary file left, nothing indexed; synced, never advised nor
+renamed; one write error and no page cache error; `ENOSPC` pauses the writes and `EIO` does not
+disable them; what was on disk before still restores; it fails on the sources before the fix) and
+`test_errors_of_the_advice_are_swallowed` (three writes synced, five advice errors counted, one
+warning, everything published and read back).
 
 ### Content-addressed multimodal pages (`Generator(mm_content_hash = True)`, `EXL3_MM_CONTENT_HASH=1`)
 
@@ -1904,6 +2206,34 @@ an image session resumed from disk after its RAM checkpoints went in the same pr
 digest's own time on the workstation's Python (the server's IMG line times decode, forward and
 digest together: 520-569 ms for the 64-token image).
 
+**Since 1.7.4: the cache salt.** Upstream's `Job(cache_salt = ...)` (a65b2fa7, bef1a4e0) mixes a
+16-byte digest (`cache_salt_hash`) into the hash of a chain's first page, so that jobs of different
+salts never share pages or checkpoints, through a third argument of `tensor_hash_checksum` used only
+where there is no previous hash. That is the same input as the digest passed as the previous hash:
+`tensor_hash_checksum(ids, None, salt) == tensor_hash_checksum(ids, salt)`, byte for byte. The fork
+takes the second form everywhere it hashes a page (`Sequence.prepare`, `Job.hash_completed_page`,
+`PageTable.checksum`, and `CachePage.update_hash` and `validate_pagetable` through it): a first page's
+previous hash is the salt digest, or None without a salt. Every hash function keeps its `(ids,
+prev_hash)` form, which the server's guard `test_the_fork_still_hashes_pages_the_way_the_tracker_mirrors`
+asserts of `content_hash_checksum`, and the fork's tests stand a two-argument function in for it.
+- A salted first page with placeholders hashes under the content hash's personalization, with the salt
+  where a previous hash would be; one without placeholders hashes exactly as upstream's salted page.
+  Without a salt a prompt's page hashes are 1.7.0's, the switch on and off, and the server's mirror
+  stays valid.
+- `PageTable.allocate_pages` takes both `salt_hash` (upstream's) and `own_ids`;
+  `PageTable.checksum(ids, prev_hash, salt_hash = None)` takes the salt only where `prev_hash` is
+  None. `Job.hash_completed_page` keeps the choice between the content hash and upstream's and
+  `_keeps_page_apart`'s early return; it sets `page.salt_hash` before that return, and
+  `other.salt_hash` when it completes another job's page.
+- Upstream's tighter checks in `validate_pagetable` (a page with a previous hash has no salt, a
+  sequence's first page has the sequence's salt) hold with the fork's features: validated after every
+  `iterate()` of the exact resume's and the page-revert fix's tests (87 and 37 rounds); the one
+  failure there is a test that fakes a page index collision of its own (the reference count check).
+- Tests: `tests/test_fork_cache_salt.py` (no GPU, no extension): the salt as previous hash, byte for
+  byte; 1.7.0's chain without a salt, content hashing on and off; a salted prompt salting its first
+  page only; different salts never sharing pages while the same salt does, validated after every
+  round, content hashing on and off; the exact resume's first-page states (under the exact resume).
+
 ### An MTP window verified with one readback (`Generator(mtp_batched_verify = True)`, `EXL3_MTP_BATCHED_VERIFY=1`)
 
 Off by default; with it off the generator behaves as upstream. For the MTP head (whatever window
@@ -2034,6 +2364,21 @@ job or raises, the past IDs, the reasons; the real sampler's `forward_window` ov
 extension against its own `forward()` one row at a time (greedy, masked, with presence), the first
 row's draw, the stacks that qualify. Marked `nogpu`; run with `--noconftest` without the compiled
 extension.
+
+**Since 1.7.4: the hot hand-off after the verify.** 1.7.4's `Generator._sync_verify_pass` (ff9e007f)
+moves the CPU expert workers' hot polling to the MTP head only when a CPU worker other than the main
+model's exists (`config.moe_cpu_hosts` holding a component other than `"text"`, or no
+`moe_cpu_hosts` at all, as on stand-ins); without one, the main model's worker stays hot through the
+verify wait and after it, instead of being set to nap with no draft worker to take over. The fork's
+branch that does not call `_sync_verify_pass` (every job's window sampled at once, whose readback has
+already waited for the pass) made the hand-off unconditionally; it now has the same condition, so the
+two paths behave alike. On production's setup (the MTP head without CPU experts, split 0) the main
+model's worker therefore stays hot after a verify, as upstream's now does: CPU time on the worker's
+cores, and no late wake for the next step's first CPU layer; not measured on the cards. Left as
+upstream: 1.7.4's hot polling through plain decode steps (`EXL3_MOE_CPU_DECODE_HOT`, on by default),
+in `iterate()`'s plain branch (no draft model, or the row ceiling trimming the window to 0); the
+staggered decode does not go through that branch, and without the MTP head it keeps the workers'
+polling as before 1.7.4. The draft window, MTP decode and window sampling tests are unchanged.
 
 ### The MTP head's update and next draft in one pass (`Generator(mtp_batched_update = True)`, `EXL3_MTP_BATCHED_UPDATE=1`)
 
@@ -2283,6 +2628,17 @@ changes, never entered without a schedule, and over the toy generator with sched
 same tokens as a fixed window, the windows taken those of the schedule, the positions drafted
 `max(1, W)`. Marked `nogpu`; run with `--noconftest` without the compiled extension.
 
+**Since 1.7.4: the calibrator after 1.7.3's reach cut** (PR #641, merge 39cb74e7; 4d762c55).
+`DraftConfidenceCalibrator.threshold()` is gone: upstream's block drafters (block MTP, DFlash) cut
+their window where the running product of estimates falls below the target (`reach_cut`);
+`draft_confidence` defaults to 0.25 for block drafters and 0.4 for sequential ones; `estimate()`
+keeps its populated bins sorted until the next label or decay and finds a score's bin by bisection,
+with the same results. All of it only with `dynamic_draft_tokens`, which the server never passes; the
+sequential MTP stop is unchanged. The fork's `estimate_many` and `rate`, which the policy reads, stay
+beside `reach_cut`; `estimate_many` now returns `estimate()` per score, checked identical to the
+fork's own loop on 300 random calibrators (scores below, inside and above the populated bins, during
+and after burn-in). No caller of `threshold()` is left in the merged tree.
+
 ### The draft window against a fixed cost per row (`Generator(draft_window = "linear", draft_row_cost = r)`, `EXL3_DRAFT_WINDOW=linear`, `EXL3_DRAFT_ROW_COST`)
 
 Off by default; with it off nothing changes. In the server: `--draft-window linear`,
@@ -2301,9 +2657,12 @@ turn the same night (the test hook, `0,1,2,3`, one request, greedy): 25.6, 32.7,
 head drafts, W = 0, the fold, the cap beside a prompt chunk, the staggered groups, no readback of
 its own) with T(n, W) = 1 + r x (n x (1 + W) - 1) in place of the measured times: a step's time
 relative to a one-row step, each row of the verification pass past the first costing r of it.
-Windows that would take more than `ROWS_MAX` (8) rows are not allowed (the fast kernels' limit:
-`MAX_BSZN` of the MoE decode, `FUSED_MAX_R` of the hyperconnections, `MAX_BSZ` of the attention
-graph), since no measure shows the cliff any more; `draft_window_stats["row_capped"]` counts the
+Windows that would take more than `ROWS_MAX` (8) rows are not allowed (on 1.6.3 the fast kernels'
+limit; since 1.6.9 the fused MoE decode and the attention and GDN graph slots take up to
+`DECODE_MAX_BSZ` = 32 rows, and what stops at 8 is the hyperconnections' fused decode pair,
+`GatedResidual.FUSED_MAX_R`, with their launch fold `HC_FOLD_MAX_R` on CUDA, as the comments in
+`generator/draft_window.py` say since the move to 1.7.4; the value is unchanged), since no measure
+shows the cliff any more; `draft_window_stats["row_capped"]` counts the
 steps so limited. Nothing is explored. Steps are still timed (`point`), so the stats' `curve` holds
 the windows taken, for reading only. `draft_window_stats` gains `policy` (`"cost"`/`"linear"`)
 and `row_cost`. `r` defaults to `ROW_COST` = 0.35 (9 / 25.6 from the measure above); with it a
@@ -2342,8 +2701,8 @@ autosplit's measuring pass, `build_mask` and the `*_ref` functions are the parit
 references (the non-cached path projects its raw keys and pools them without a plane). At
 production's 370k-token cache that is 1445 pages x 64 KiB = 90 MiB per layer, 1.06 GiB for the 12
 layers (5 on the first card, 7 on the second with production's device split) and 90 MiB more for
-the MTP head (first card), plus 64 KiB per QSA layer in every page image the CPU and disk tiers
-store.
+the MTP head (first card), plus, up to 1.7.0, 64 KiB per QSA layer in every page image the CPU and
+disk tiers store (1.7.4 leaves raw keys out of the images: below).
 
 **What the switch does.** The raw plane becomes a ring of 32 tokens per page (`RAW_TAIL_DEFAULT`;
 8 KiB per page and layer): token t of a page at slot t % 256 % 32, i.e. the last 32 positions
@@ -2396,12 +2755,14 @@ that holds unless something wrote 32 positions further on in the same page since
 - *Tensor parallelism.* `tp_export` carries the ring to the rank that holds a QSA layer whole (the
   ring is the same per-layer storage there). Not run.
 
-**Page images and the disk tier.** The ring is not in `get_tensors()`, so the CPU tier's slots and
-the disk tier's page files lose the raw keys: 64 KiB per QSA layer (832 KiB with the MTP head's
-layer) of every page image. The disk tier's fingerprint covers the image layout
-(`cache_fingerprint`'s `segments` and `image_size`), so the switch on and off are two fingerprint
-directories: a page of one layout is never read under the other; going back opens the old one, and
-the one not in use keeps its share of the root's budget until removed (rule 27 of the server).
+**Page images and the disk tier, up to 1.7.0.** The ring is not in `get_tensors()`, so the CPU
+tier's slots and the disk tier's page files lose the raw keys: 64 KiB per QSA layer (832 KiB with
+the MTP head's layer) of every page image. The disk tier's fingerprint covers the image layout
+(`cache_fingerprint`'s `segments` and `image_size`), so up to 1.7.0 the switch on and off are two
+fingerprint directories: a page of one layout is never read under the other; going back opens the
+old one, and the one not in use keeps its share of the root's budget until removed (rule 27 of the
+server). From 1.7.4 upstream leaves raw keys out of every page image, ring or not, and the switch
+keeps the directory (below).
 
 - `Cache.qsa_raw_tail` is the ring in effect (0: off, refused, or no QSA layer); a layer's
   `raw_tail` the same per layer. `util/memory.py`'s report counts the ring as cache.
@@ -2443,6 +2804,73 @@ the card where CUDA is available: on the workstation they are the first GPU chec
 `nogpu`; run with `--noconftest`. On a machine with no CUDA the file switches Triton's interpreter
 on for the session when it is the first to import triton (the switch is read at the import); the
 compile checks run in a process of their own.
+
+**Since 1.7.4: the decode graph's fused prep, ring form.** Upstream's 3961417d makes one kernel do
+the graph slot's QSA prep: the indexer query's norm and rope, the raw-key store and the pooled-key
+update (`_qsa_prep_kernel`), on by default (`EXL3_QSA_FUSE_PREP`, NEOX rope). It writes raw keys at
+`phys * page_size + pos % page_size` and reads the block's earlier tokens back from there; with the
+ring that address is outside the ring plane, so on 1.7.4 as merged by git every decode step would
+have written past the end of the plane. `_qsa_prep_ring_kernel` (`qsa_triton.py`) is the same kernel
+with a `RING` constexpr, and only two addresses change: the store goes to slot
+`pos % page_size % RING` of the page's ring row, the reads of tokens before the step to
+`(block start + j) % RING`. `BCAttn._configure_qsa` takes it when the layer has a ring (the ring
+check now comes before the choice); with the fused prep off, the ring append and pool update above.
+- Race-free as the unfused pair: a step's rows plus the P - 1 tokens of the block it starts in fit
+  the ring (q_len + P - 1 <= RING, asserted per slot), so no slot the step reads is one it writes.
+- Same results: compiled for sm_120 at q_len 1, 4 and 16, with and without the query role, both
+  kernels have the same runtime signature and the same floating-point instructions in the same order,
+  opcode for opcode (105 without the query role, 180 with it). In the interpreter, over the same
+  random verification passes (1 to 16 rows, drafts rejected, one or three sequences per call, queries
+  on or off), the pooled planes and the indexer queries come out equal bit for bit after every pass,
+  and the ring holds the full plane's raw keys for the tokens the next append reads.
+- Tests: `test_the_rings_fused_prep_is_the_full_planes` (the interpreter),
+  `test_the_slot_compiles_the_rings_fused_prep_with_the_same_arithmetic`,
+  `test_the_slot_takes_the_rings_kernels_with_the_fused_prep_off` (`EXL3_QSA_FUSE_PREP=0`);
+  `test_the_slot_kernels_take_the_full_plane_kernels_arguments` covers the prep pair too.
+- Still open (since 1.6.9): the eager ring pool update sums a block in token order, the full plane's
+  as a tree. `test_the_eager_rows_kernel_has_the_same_arithmetic` is now a strict xfail that says so,
+  and turns red once the two sums agree again. The decode slot has no such difference: its fused prep
+  is the same arithmetic in both forms.
+
+**Since 1.7.4: the disk tier no longer moves with the ring.** Upstream's 74d2b9de makes `CPUPageCache`
+lay its slots out from `CacheLayer.get_archive_tensors()`, K/V plus the pooled keys, ring or not: a
+complete page's raw keys are never read again. The images, the segment table and the fingerprint are
+the same with the ring on or off, and sysmem does not change them either (the same layer classes, the
+same shapes over the arena). `test_the_disk_tier_keeps_its_directory_with_the_ring` replaces
+`test_the_disk_tier_opens_another_directory_with_the_ring`. (Server side: golden rule 33's "the page
+image changes, so the disk tier opens another fingerprint directory" holds no longer from 1.7.4.)
+
+**Since 1.7.4: the ring with the planes in host memory** (`EXL3_SPARSE_KV_SYSMEM`,
+`Cache(sysmem = True)`). Upstream's offload puts a QSA layer's K/V and raw keys in a mapped pinned
+arena and leaves only the pooled plane and a small hot block cache (`QSAHotCache`) in VRAM. With the
+ring, what goes to the arena is the ring (`raw_k_shape`), not the full raw plane: every kernel that
+reads raw keys addresses the ring through the block table wherever it lives, and the hot block cache
+holds K/V only. So the ring then saves host RAM, not VRAM, and `raw_tail_saved_bytes()` reports 0
+(the server's `/status.qsa_raw_keys` shows the switch on and 0 saved). `copy_page` copies the whole
+ring row and drops the destination's hot residency.
+
+Beside the fork's lanes (prefill thread, two-card pipeline, staggered decode) sysmem needs no
+refusal. The hot block cache's residency tables (`slot_of`, `owner`, `stamp`, `claim`, `state`,
+`misses`) are written by the decode graph slot's claim, fill and map launches (`qsa_hot.py`), the
+only code that reads residency and trusts it, and by the write hooks' invalidations (`update_kv`,
+`update_kv_direct`, `copy_page`, `pages_rewritten`), which only set `slot_of` entries to -1.
+- The graph slots serve passes of at most 16 rows (`MAX_QLEN`) and a side lane carries only prompt
+  chunks of `side_min_tokens` (33 at the least), so claim, fill and map run only on the generator's
+  thread (the decode, the staggered groups, the drafts). A side lane's chunk takes the eager path,
+  which reads the host planes into fresh allocations (`index_select` for the dense prefill,
+  `stage_unique` for the sparse union), never the hot pool, and touches residency only through
+  `invalidate_range` over the blocks it writes, on pages its job holds alone, which no decode entry
+  maps.
+- The lanes share each card's stream (`util/lane.py`), so kernels run in issue order. A side lane's
+  `index_fill_` can land between two of a module's lane-0 launches, on entries they do not look up;
+  on a slot a fill is evicting, the fill's compare-and-swap on `slot_of` and the unconditional -1
+  give the same result in either order.
+- The staggered decode issues one group's step through a layer before the other's, and the epoch per
+  step keeps their slots apart. A job's last chunk issues its invalidations before its result is
+  collected, so before its first decode step on the same stream. Restores, defragmentation and the
+  exact resume's page copies call `pages_rewritten` or `copy_page` from the generator's thread.
+- What the side lanes pay is host syncs on the sysmem prefill paths (`.item()`, `torch.nonzero`):
+  time, not correctness. Unverified on the cards; production does not use sysmem.
 
 ### More of a chunk's experts streamed while a decode goes on beside it (`EXL3_MOE_STREAM_T_BESIDE`)
 
@@ -2832,6 +3260,26 @@ and 0.58; three: 39k and 0.60 against 51k and 0.60) they are a direction, not th
 Tests: `tests/test_host_fastpath.py` (no GPU, no extension; marked `nogpu`, run with
 `--noconftest`), the scenario's plan and report in `tests/test_exact_check.py`.
 
+**Since 1.7.4: the fast path stands aside for the fold and the export.** c7ba8e71 raises
+`DECODE_FOLD_MAX_R` from 2 to 8, so a `GatedResidual.apply_` of up to 8 decode rows defers its
+update into the next site's mix (`params["hc_pending"]`); 180bd976 adds the export capture of
+`_gr_export_next` to `GatedResidual.mix()` and the terminal `forward()` (the collapsed state for a
+drafter that reads a layer's state, `export_state_layers`; Qwen4Exp's MTP head reads
+`export_state_norm_keys` instead). The fast `apply_` took every 3-8 row call and the fast `mix` never
+captured: with the switch on the fold was skipped (harmless) and such a drafter would have been
+handed stale streams. Now:
+- upstream's deferral test is one method, `GatedResidual._apply_defers` (`can_defer_prefill` /
+  `can_defer_decode` verbatim); the fast `apply_` hands the call to the plain one whenever it says
+  yes, and whenever `hc_pending`, `quant_preserve` or `capture` is in the params or R is outside 1 to
+  `FUSED_MAX_R`;
+- the fast `mix` hands the call to the plain one (`_mix_out_plain`) when the params name this site as
+  `_gr_export_next`.
+
+With 1.7.4 every decode row count of a folding site takes the plain `apply_`; the fast one serves
+the sites that cannot defer (`export_state_layers`, non-fp32 or non-contiguous streams).
+`test_an_entry_made_again_by_another_thread` passes `export_state_layers` so that its site still
+goes through the fast `apply_`.
+
 ## A routed expert is read once per decode step (a bench and a check, no switch)
 
 The night profiling of 2026-10-24 (server repo, `docs/REPORT-profiling-20261024.md`, 2.3 and
@@ -2942,6 +3390,12 @@ Command lines for the GPU window (fish, production stopped; the dry run touches 
     /home/daniele/miniconda3/envs/tabbyapi/bin/python /home/daniele/Desktop/exllamav3/experiments/moe_decode_bench.py --dry-run --model /home/daniele/models/Qwen3.8-Flash-Next-exl3-2.05bpw_h4_ng4/
     /home/daniele/miniconda3/envs/tabbyapi/bin/python /home/daniele/Desktop/exllamav3/experiments/moe_decode_bench.py --model /home/daniele/models/Qwen3.8-Flash-Next-exl3-2.05bpw_h4_ng4/ --out /home/daniele/exl3-moe-bench
     /home/daniele/miniconda3/envs/tabbyapi/bin/python /home/daniele/Desktop/exllamav3/experiments/exact_check.py --scenarios 12 --device-split 23:233,25:253 --out /home/daniele/exl3-exact-check-s12
+
+**Since 1.7.4: the wide tile is the default on Blackwell at 3 to 8 decode rows.** dp4a stops at 2
+rows; from 3 the MMA kernels take the wide tile when its grid has at least two blocks per SM: the
+geometry `EXL3_MOE_COOP_WIDE=1` used to force, which production left off on 2026-10-25 (above).
+`EXL3_MOE_COOP_WIDE=0` does not restore v1.7.0: it forces the narrow tile everywhere and turns off
+the one-slot fp32 shared-expert path. Outputs differ from 1.7.0; only the cards can say by how much.
 
 ## The overnight exact check (`experiments/exact_check.py`)
 

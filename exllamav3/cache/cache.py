@@ -1,6 +1,7 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import deque
+import os
 from typing import Type
 import torch
 from typing import TYPE_CHECKING
@@ -8,6 +9,56 @@ if TYPE_CHECKING:
     from ..model import Model, Config
     from ..modules import Attention
 import weakref
+
+
+def alloc_sysmem_views(
+    specs: list[tuple[tuple[int, ...], torch.dtype]],
+    device: torch.device | str | int,
+    what: str,
+):
+    """
+    Allocate a single mapped PinnedArena backing all (shape, dtype) tensors in `specs`, returning
+    (arena, host_slices, device_views).
+
+    PinnedArena checks host MemAvailable (via check_host_memory / EXL3_HOST_MEM_RESERVE_MB) before
+    mapping and registers the exact byte size with PORTABLE | MAPPED (required=True), avoiding
+    PyTorch's power-of-two pinned-allocator bloat and returning the memory straight to the OS on
+    arena.close(). Caller must drop all device_views and host_slices before calling arena.close().
+    """
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        ts = [torch.zeros(shape, dtype = dtype, device = dev) for shape, dtype in specs]
+        return None, ts, ts
+
+    import math
+    from ..ext import exllamav3_ext as ext
+    from ..util.pinned_arena import PinnedArena
+
+    align = 256
+    offsets = []
+    total = 0
+    for shape, dtype in specs:
+        nbytes = math.prod(shape) * dtype.itemsize
+        offsets.append((total, nbytes))
+        total = (total + nbytes + align - 1) // align * align
+
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    with torch.cuda.device(dev_idx):
+        arena = PinnedArena(total, what, mapped = True, required = True)
+    host_slices = []
+    dev_views = []
+    try:
+        for (shape, dtype), (off, nbytes) in zip(specs, offsets):
+            h = arena.tensor[off : off + nbytes].view(dtype).view(shape)
+            v = ext.pinned_cuda_view(h, dev_idx)
+            host_slices.append(h)
+            dev_views.append(v)
+    except BaseException:
+        dev_views.clear()
+        host_slices.clear()
+        arena.close()
+        raise
+    return arena, host_slices, dev_views
 
 class CacheLayer(ABC):
     """
@@ -77,6 +128,10 @@ class CacheLayer(ABC):
     def get_tensors(self):
         pass
 
+    def get_archive_tensors(self):
+        """Tensors persisted for completed full pages in CPU/disk prefix cache tiers."""
+        return self.get_tensors()
+
     @abstractmethod
     def storage_size(self):
         pass
@@ -84,6 +139,11 @@ class CacheLayer(ABC):
     @abstractmethod
     def overhead_size(self):
         pass
+
+    @classmethod
+    def can_sysmem(cls, attention) -> bool:
+        """Whether this cache layer supports offloading its large KV/pool tensors to pinned host RAM."""
+        return False
 
     @abstractmethod
     def tp_export(self, plan):
@@ -101,6 +161,8 @@ class Cache:
         max_history: int = 0,
         recurrent_dtype: torch.dtype = torch.half,
         qsa_raw_tail: int | bool | None = None,
+        sysmem: bool | None = None,
+        sysmem_num_layers: int | None = None,
         **kwargs
     ):
         """
@@ -145,11 +207,24 @@ class Cache:
             QSA attention layers (Qwen3.8-Flash-Next): keep the indexer's raw keys only for the blocks
             being built, in a ring of this many tokens per page instead of a raw key for every token
             (True: 32 tokens; None: EXL3_QSA_RAW_TAIL; 0/False: off). Same results, 56 KiB less VRAM per
-            page and QSA layer with 32 tokens, and smaller page images in the CPU and disk tiers (whose
-            fingerprint changes with them). Models without recurrent states are refused (their prompt
+            page and QSA layer with 32 tokens. The page images of the CPU and disk tiers are the same
+            with the ring or without it (upstream leaves raw keys out of them, get_archive_tensors),
+            and so is the disk tier's fingerprint. Models without recurrent states are refused (their prompt
             cache reuses partial pages, and banned strings rewind them by truncation); a generator
             whose drafts are longer than the ring serves is refused too, and one whose model is such
             a model while its MTP head's cache has the ring (cache/qsa.py, check_raw_tail)
+
+        :param sysmem:
+            If True, offload large sparse KV pools (QSA K/V + raw_k, DSA CSA pools) to pinned host RAM
+            accessed via zero-copy device views (pinned_cuda_view), keeping only the compact indexer
+            planes in VRAM. Defaults to EXL3_SPARSE_KV_SYSMEM=1 (False if unset). Setting sysmem=False
+            disables offload even if an environment variable is set
+
+        :param sysmem_num_layers:
+            Maximum number of eligible sparse layers to offload to pinned host RAM (first N layers;
+            -1 for all, 0 for none). When given (and sysmem is not False), enables sysmem offload for
+            up to that many layers. Defaults to EXL3_SPARSE_KV_SYSMEM_LAYERS if set, else all eligible
+            layers when sysmem is True
         """
         self.model = model
         # Set by Model.load() / cleared by Model.unload(): cache tensors are allocated by the
@@ -158,6 +233,21 @@ class Cache:
         self.initialized = False
         self.config = model.config
         self.max_num_tokens = max_num_tokens
+
+        if sysmem is False:
+            sysmem_budget = 0
+        elif sysmem_num_layers is not None:
+            sysmem_budget = int(sysmem_num_layers)
+        elif sysmem is True:
+            sysmem_budget = -1
+        else:
+            env_layers = os.environ.get("EXL3_SPARSE_KV_SYSMEM_LAYERS", "").strip()
+            if env_layers:
+                sysmem_budget = int(env_layers)
+            elif os.environ.get("EXL3_SPARSE_KV_SYSMEM", "0") == "1":
+                sysmem_budget = -1
+            else:
+                sysmem_budget = 0
 
         from .fp16 import CacheLayer_fp16
         self.layer_type = layer_type or CacheLayer_fp16
@@ -179,6 +269,7 @@ class Cache:
         cl = self.model.get_cache_layers()
         self.num_layers = len(cl)
         self.layers = {}
+        offloaded = 0
         for attn in cl:
             # Attention variants with a different cache geometry (MLA stores one latent plus one
             # shared rope key instead of per-head K/V) map the requested layer type to their own
@@ -188,9 +279,21 @@ class Cache:
             )
             if raw_tail and issubclass(layer_type, QSAPlanes):
                 layer_kwargs = dict(layer_kwargs, raw_tail = raw_tail)
+            eligible = layer_type.can_sysmem(attn)
             for instance in self.model.get_layer_instances(attn.layer_idx):
+                if eligible and (sysmem_budget < 0 or offloaded < sysmem_budget):
+                    inst_kwargs = {**layer_kwargs, "sysmem": True}
+                    if hasattr(layer_type, "default_hot_tokens") and "hot_tokens" not in inst_kwargs:
+                        inst_kwargs["hot_tokens"] = layer_type.default_hot_tokens(
+                            attn, max_batch_size, max_history, self.max_num_tokens
+                        )
+                    offloaded += 1
+                else:
+                    inst_kwargs = layer_kwargs
                 self.layers[instance] = \
-                    layer_type(self.config, attn, id(self), self.max_num_tokens, **layer_kwargs)
+                    layer_type(self.config, attn, id(self), self.max_num_tokens, **inst_kwargs)
+        self.sysmem = offloaded > 0
+        self.sysmem_num_layers = offloaded
 
         # The ring in effect (0: the full raw plane, or no QSA layer)
         rings = [l for l in self.layers.values() if getattr(l, "raw_tail", 0)]
@@ -211,7 +314,11 @@ class Cache:
         self.recurrent_layers = {}
         for layer in rl:
             for instance in self.model.get_layer_instances(layer.layer_idx):
-                ls = layer.layer_state_cls(layer, max_batch_size, max_history, id(self))
+                # MLA window rings are stored like the paged MLA cache (fp16 or packed)
+                if hasattr(layer, "make_layer_state"):
+                    ls = layer.make_layer_state(self.layer_type, kwargs, max_batch_size, max_history, id(self))
+                else:
+                    ls = layer.layer_state_cls(layer, max_batch_size, max_history, id(self))
                 if recurrent_dtype != torch.float and hasattr(ls, "set_state_dtype") and not getattr(layer, "mamba2", False):
                     ls.set_state_dtype(recurrent_dtype)
                 self.recurrent_layers[instance] = ls
@@ -351,6 +458,13 @@ class Cache:
         for layer in self.layers.values():
             tensors += layer.get_tensors()
         return tensors
+
+
+    def pages_rewritten(self, pages = None):
+        """Notify layers that hold a VRAM hot cache over host pages that pages were rewritten externally."""
+        for layer in self.layers.values():
+            if layer is not None and hasattr(layer, "pages_rewritten"):
+                layer.pages_rewritten(pages)
 
 
     def alloc_state(self, layer_instance, device: torch.Device):

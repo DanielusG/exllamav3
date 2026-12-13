@@ -970,6 +970,7 @@ def _load_job():
     sys.modules[f"{pkg}.tokenizer"].MMEmbedding = _Any
     stub("generator.pagetable", Sequence = _Any, tensor_hash_checksum = lambda ids, prev: b"",
          content_hash_checksum = lambda ids, prev: b"", random_hash = lambda: b"",
+         cache_salt_hash = lambda salt: None,
          is_content_hash = lambda h: h[:8] != bytes(8), prev_ids = lambda *a, **k: None)
     stub("generator.filter", Filter = _Any)
     stub("generator.loop_detect", LoopDetector = _Any)
@@ -1051,6 +1052,7 @@ def real_job(prompt: int, chunk: int, interval: int, cached_pages: int = 0):
     job.generator = gen
     seq = types.SimpleNamespace(
         kv_position = cached_pages * PAGE,
+        salt_hash = None,
         sequence_ids = Ids(prompt + 1),
         allocated_pages = [Page(f"p:{i}".encode()) for i in range(prompt // PAGE + 2)],
         prefill_complete = False,

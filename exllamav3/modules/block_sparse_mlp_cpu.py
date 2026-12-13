@@ -696,6 +696,8 @@ class BlockSparseMLP_CPU:
              self.num_local_experts, self.routing_first, self.routing_last) = self._split_saved
             self._split_saved = None
             self.cpu_split_first = None
+            self._split_prefill_gpu_counts = None
+            self.__dict__.pop("_split_prefill_gpu_counts_lanes", None)
             if self._split_map is not None:
                 reg = getattr(self.config.infer_params, "moe_cpu_swap_modules", None)
                 if reg is not None and self in reg:
@@ -731,6 +733,7 @@ class BlockSparseMLP_CPU:
         picks. The selections of a prefill-size batch, from whichever thread, are the ones a
         prefill weight applies to (_split_hist_apart): the decode-size paths count into
         _split_hist, the fused issue in its kernel."""
+        self._put_prefill_gpu_counts(None)
         if self._split_map is not None:
             self._split_submit_rows = bsz
             self._split_swap_tick()
@@ -752,13 +755,45 @@ class BlockSparseMLP_CPU:
                 pending = _sprof_wrap("issue", self.cpu_layer_idx, call) \
                     if _split_prof else call()
                 if pending is not None:
-                    return None, ("fused", pending)
+                    return None, self._split_hold(("fused", pending))
             sel_cpu = self._split_translate(selected_experts)
-            return None, self.cpu_host.submit_issue(
-                self.cpu_layer_idx, y, sel_cpu, routing_weights)
+            return None, self._split_hold(self.cpu_host.submit_issue(
+                self.cpu_layer_idx, y, sel_cpu, routing_weights))
+        # (fork: prefill = True, the hits of a prefill-size batch go where _split_hist_apart says)
         sel_cpu = self._split_translate(selected_experts, prefill = True)
-        return self.cpu_host.submit_prefill(
-            self.cpu_layer_idx, y, sel_cpu, routing_weights), None
+        # Single unified histogram over all physical slots [0..first+E_cpu) so both the GPU-resident
+        # path and the streamed CPU path share one host sync instead of two. Under dynamic placement,
+        # _split_translate has already rewritten selected_experts to physical slot ids in place
+        # (including any spare promote-on-miss slots: total_bins == num_experts + _split_spares).
+        overlap_opt = os.environ.get("EXL3_MOE_PREFILL_OVERLAP", "1") != "0"
+        pre_cpu_counts = None
+        self._put_prefill_gpu_counts(None)
+        spec = self.cpu_host.specs[self.cpu_layer_idx]
+        stream_eligible = (
+            spec.get("expert_bytes") is not None
+            and spec["expert_bytes"] <= self.cpu_host.wslot_size
+            and self.cpu_layer_idx in self.cpu_host.aux
+        )
+        if overlap_opt and stream_eligible and self.routing_first == 0 and self.num_local_experts == self.cpu_split_first:
+            E_cpu = spec["num_experts"]
+            total_bins = self.cpu_split_first + E_cpu
+            if total_bins == self.num_experts + self._split_spares:
+                all_flat = selected_experts.reshape(-1)
+                all_counts1 = torch.zeros(total_bins + 1, dtype = torch.long, device = all_flat.device)
+                all_counts1.scatter_add_(0, all_flat + 1, torch.ones_like(all_flat))
+                all_h = all_counts1.tolist()
+                gpu_list = all_h[1 : 1 + self.cpu_split_first]
+                cpu_list = all_h[1 + self.cpu_split_first : 1 + total_bins]
+                gpu_sent = all_h[0] + sum(cpu_list)
+                cpu_neg = all_h[0] + sum(gpu_list)
+                self._put_prefill_gpu_counts(gpu_list + [gpu_sent])
+                pre_cpu_counts = (cpu_neg, cpu_list)
+        partial, pending = self.cpu_host.begin_prefill(
+            self.cpu_layer_idx, y, sel_cpu, routing_weights,
+            precomputed_counts = pre_cpu_counts, defer_compute = overlap_opt)
+        if pending is not None:
+            return None, self._split_hold(("streamed_prefill", pending))
+        return partial, None
 
     def _split_translate(self, selected_experts, prefill = False):
         """Copy-path selection translate: dynamic placement runs the map kernel (hit counts,
@@ -772,18 +807,22 @@ class BlockSparseMLP_CPU:
         if hist is None:
             hist = self._split_hist
         n = selected_experts.numel()
-        buf = self._split_selcpu_t
-        if current_lane():
-            # A thread issuing beside the decode (util/lane.py) translates into a buffer of its
-            # own: the decode's copy path would write the module's between this call's kernels
+        if n > 2048 or current_lane():
+            # Prefill-sized selections stay transient so 40+ layers don't pin multi-MB buffers. A
+            # thread issuing beside the decode (util/lane.py, fork) translates into a buffer of its
+            # own whatever the size: the decode's copy path would write the module's between this
+            # call's kernels
             buf = torch.empty(n, dtype = torch.long, device = selected_experts.device)
-        elif buf is None or buf.numel() < n:
-            buf = self._split_selcpu_t = torch.empty(
-                max(n, 64), dtype = torch.long, device = selected_experts.device)
-        sel_cpu = buf[:n].view(selected_experts.shape)
+        else:
+            buf = self._split_selcpu_t
+            if buf is None or buf.numel() < n:
+                buf = self._split_selcpu_t = torch.empty(
+                    max(n, 64), dtype = torch.long, device = selected_experts.device)
+            buf = buf[:n]
+        sel_cpu = buf.view(selected_experts.shape)
         ext.moe_split_map(
             selected_experts.view(-1), self._split_map, hist,
-            buf[:n], self.cpu_split_first)
+            buf, self.cpu_split_first)
         return sel_cpu
 
     def _split_hist_apart(self):
@@ -821,8 +860,8 @@ class BlockSparseMLP_CPU:
         if params.get("autosplit_measure"):
             return torch.zeros_like(y, dtype = torch.float).reshape(shape), None
         if y.shape[0] < self.cpu_host.stream_min_rows:
-            return None, self.cpu_host.submit_issue(
-                self.cpu_layer_idx, y, selected_experts, routing_weights)
+            return None, self._split_hold(self.cpu_host.submit_issue(
+                self.cpu_layer_idx, y, selected_experts, routing_weights))
         return self.cpu_host.submit_prefill(
             self.cpu_layer_idx, y, selected_experts, routing_weights
         ).reshape(shape), None
@@ -832,13 +871,20 @@ class BlockSparseMLP_CPU:
         final_hidden_states, cpu_pending = self.cpu_offload_issue(shape, y, selected_experts, routing_weights, params)
         return self.cpu_split_combine(final_hidden_states, None, cpu_pending, shape)
 
-    def cpu_split_combine(self, final_hidden_states, cpu_partial, cpu_pending, shape):
+    def cpu_split_combine(self, final_hidden_states, cpu_partial, cpu_pending, shape, fhs_ext = None):
         """Fold the CPU tail partial into the routed sum (stream-ordered: the collect
         enqueues a flag wait ahead of the readback, so the add consumes the worker's output
         exactly when it is ready). Fused handles add in place straight from the pinned slot
         (or skip the readback entirely for a job with no CPU-resident picks)."""
         if cpu_pending is not None:
-            if isinstance(cpu_pending, tuple) and cpu_pending[0] == "fused":
+            # (fork: each collect below, once through, takes the pending over from cpu_split_drain)
+            if isinstance(cpu_pending, tuple) and cpu_pending[0] == "streamed_prefill":
+                if fhs_ext is not None and final_hidden_states is not None:
+                    self.cpu_host.finish_prefill(cpu_pending[1], out_ext = fhs_ext)
+                    self._split_take_held()
+                    return final_hidden_states
+                cpu_partial = self.cpu_host.finish_prefill(cpu_pending[1])
+            elif isinstance(cpu_pending, tuple) and cpu_pending[0] == "fused":
                 if _host_fastpath:
                     f2 = self._fast_rows_view(final_hidden_states)
                 else:
@@ -848,13 +894,88 @@ class BlockSparseMLP_CPU:
                                 lambda: self.cpu_host.submit_collect_fused(cpu_pending[1], f2))
                 else:
                     self.cpu_host.submit_collect_fused(cpu_pending[1], f2)
+                self._split_take_held()
                 return final_hidden_states
-            cpu_partial = self.cpu_host.submit_collect(cpu_pending)
+            else:
+                cpu_partial = self.cpu_host.submit_collect(cpu_pending)
+            self._split_take_held()
         if cpu_partial is not None:
             # Whole-layer offload: the worker's output is the routed sum
-            final_hidden_states = cpu_partial.view(shape) if final_hidden_states is None \
-                else final_hidden_states + cpu_partial.view(shape)
+            if final_hidden_states is None:
+                final_hidden_states = cpu_partial.view(shape)
+            elif fhs_ext is not None:
+                final_hidden_states += cpu_partial.view(shape)
+            else:
+                final_hidden_states = final_hidden_states + cpu_partial.view(shape)
         return final_hidden_states
+
+    def _split_hold(self, pending):
+        """Fork: what cpu_split_submit / cpu_offload_issue leave for cpu_split_combine, kept per lane
+        (util/lane.py) until the combine takes it over, so that a forward that raises in between can
+        complete it (cpu_split_drain). Returns `pending`."""
+        lane = current_lane()
+        if lane:
+            self.__dict__.setdefault("_split_held_lanes", {})[lane] = pending
+        else:
+            self._split_held = pending
+        return pending
+
+    def _split_take_held(self):
+        """The calling lane's held pending (_split_hold), cleared"""
+        lane = current_lane()
+        if lane:
+            lanes = self.__dict__.get("_split_held_lanes")
+            return lanes.pop(lane, None) if lanes else None
+        pending = self.__dict__.get("_split_held")
+        if pending is not None:
+            self._split_held = None
+        return pending
+
+    def cpu_split_drain(self):
+        """
+        Fork: called by BlockSparseMLP.forward when the forward raises (a VRAM OOM in the GPU-resident
+        tiers between the submit and the collect, an interrupt). What the calling lane's submit left
+        with the worker is completed: a streamed prefill's published tail and weight slots
+        (abandon_prefill: since 1.7.4 the tail stays published across the layer's GPU-resident
+        tiers), a decode-size job's slot (abandon_fused, abandon_issue). Without it the job's consumed
+        flag is never written and the next job on its slot (the request made again, the next chunk)
+        waits for it for ever. Nothing is read back. Never raises.
+        """
+        try:
+            # (unbound: BlockSparseMLP.forward calls this on upstream's test stand-ins too)
+            pending = BlockSparseMLP_CPU._split_take_held(self)
+            if pending is None:
+                return
+            host = self.cpu_host
+            if isinstance(pending, tuple) and len(pending) == 2 and pending[0] == "streamed_prefill":
+                host.abandon_prefill(pending[1])
+            elif isinstance(pending, tuple) and len(pending) == 2 and pending[0] == "fused":
+                host.abandon_fused(pending[1])
+            else:
+                host.abandon_issue(pending)
+        except BaseException as e:
+            print(f" !! CPU MoE: could not complete the pending work of a failed layer: {e!r}", flush = True)
+
+    def _put_prefill_gpu_counts(self, counts):
+        """The GPU-resident experts' counts of the unified histogram (cpu_split_submit), for
+        BlockSparseMLP.forward's tier plan of the same pass (_take_prefill_gpu_counts). Fork: kept
+        per lane (util/lane.py), as a decode step on lane 0 goes through this module while a
+        prompt chunk does on another lane; lane 0's is upstream's attribute"""
+        lane = current_lane()
+        if lane:
+            self.__dict__.setdefault("_split_prefill_gpu_counts_lanes", {})[lane] = counts
+        else:
+            self._split_prefill_gpu_counts = counts
+
+    def _take_prefill_gpu_counts(self):
+        """The counts _put_prefill_gpu_counts left for this lane's pass, cleared"""
+        lane = current_lane()
+        if lane:
+            lanes = self.__dict__.get("_split_prefill_gpu_counts_lanes")
+            return lanes.pop(lane, None) if lanes else None
+        counts = getattr(self, "_split_prefill_gpu_counts", None)
+        self._split_prefill_gpu_counts = None
+        return counts
 
     def _fast_out_bszn(self, bsz, eshape):
         """Host fast path, for BlockSparseMLP.forward's fused decode tier:

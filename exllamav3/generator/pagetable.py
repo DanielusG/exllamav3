@@ -22,10 +22,24 @@ from ..tokenizer import mm_embedding
 from ..util import profile_opt
 
 
-def _tensor_blake2b_checksum(tensor: torch.Tensor, prev_hash: bytes | None) -> bytes:
+def cache_salt_hash(cache_salt: str | None) -> bytes | None:
+    if not cache_salt:
+        return None
+    hasher = hashlib.blake2b(digest_size = 16)
+    hasher.update(b"cache_salt\0")
+    hasher.update(cache_salt.encode("utf-8"))
+    return hasher.digest()
+
+def _tensor_blake2b_checksum(
+    tensor: torch.Tensor,
+    prev_hash: bytes | None,
+    salt_hash: bytes | None = None,
+) -> bytes:
     hasher = hashlib.blake2b(digest_size = 16)
     if prev_hash is not None:
         hasher.update(prev_hash)
+    elif salt_hash is not None:
+        hasher.update(salt_hash)
     hasher.update(tensor.numpy().tobytes())
     return hasher.digest()
 
@@ -56,6 +70,13 @@ def content_hash_checksum(tensor: torch.Tensor, prev_hash: bytes | None) -> byte
     can be read back into the text ids, the placeholders' positions, rows and digests, and the previous hash.
     Two pages with different images, or with one image at different rows or positions, never give the same
     input.
+
+    A job's cache salt (Job(cache_salt = ...), upstream's) goes in as the previous hash of its first page: the
+    sites that hash a page with this function pass prev_hash if prev_hash is not None else salt_hash, which is
+    what tensor_hash_checksum(ids, None, salt_hash) does, byte for byte (the salt digest stands where a previous
+    hash would). So a salted first page hashes here as upstream's for a page without placeholders, and the
+    signature stays (ids, prev_hash) for every caller (the server's cache tracker among them). Without a salt
+    nothing changes.
     """
     a = tensor.numpy().reshape(-1)
     if not (a >= FIRST_MM_EMBEDDING_INDEX).any():
@@ -131,6 +152,10 @@ class CachePage:
     # only meaningful within this process (see Sequence.allocate_pages), so the disk tier does not keep the page
     persistable: bool = True
 
+    # Optional tenant cache-salt digest applied to root (page 0) hashing so different salts never share pages
+    salt_hash: bytes | None = None
+    salt_hash_revert: bytes | None = None
+
     def __repr__(self):
         return (
             f"CachePage: idx = {self.page_index}, ref_count = {self.ref_count}, "
@@ -164,6 +189,7 @@ class CachePage:
     def backup(self):
         self.phash_revert = self.phash
         self.prev_hash_revert = self.prev_hash
+        self.salt_hash_revert = self.salt_hash
         self.access_serial_revert = self.access_serial
         self.kv_position_revert = self.kv_position
         self.can_revert = True
@@ -173,6 +199,7 @@ class CachePage:
         assert self.can_revert
         self.phash = self.phash_revert
         self.prev_hash = self.prev_hash_revert
+        self.salt_hash = self.salt_hash_revert
         self.access_serial = self.access_serial_revert
         self.kv_position = self.kv_position_revert
         self.can_revert = False
@@ -197,6 +224,7 @@ class CachePage:
         self.ref_count += 1
         self.access_serial = serial
         self.prev_hash = None
+        self.salt_hash = None
         self.can_revert = False
         self.kv_position = 0
 
@@ -211,6 +239,7 @@ class CachePage:
         self.ref_count += 1
         self.access_serial = serial
         self.prev_hash = None
+        self.salt_hash = None
         self.kv_position = 0
 
     # Decrease reference count
@@ -223,6 +252,8 @@ class CachePage:
             if self.phash in self.pagetable.referenced_pages or self.phash in self.pagetable.unreferenced_pages:
                 self.phash = _randomhash()
                 self.prev_hash = None
+                self.salt_hash = None
+                self.kv_position = 0
             assert self.phash not in self.pagetable.unreferenced_pages
             self.pagetable.unreferenced_pages[self.phash] = self
 
@@ -232,6 +263,7 @@ class CachePage:
         del self.pagetable.unreferenced_pages[self.phash]
         self.phash = _randomhash()
         self.prev_hash = None
+        self.salt_hash = None
         self.kv_position = 0
         self.can_revert = False
         self.sequence[:, :] = 0
@@ -241,7 +273,7 @@ class CachePage:
     # Update hash
     def update_hash(self, newhash = None):
         if newhash is None:
-            newhash = self.pagetable.checksum(self.sequence, self.prev_hash)
+            newhash = self.pagetable.checksum(self.sequence, self.prev_hash, self.salt_hash)
         assert self.ref_count > 0
         assert self.kv_position == PAGE_SIZE
         del self.pagetable.referenced_pages[self.phash]
@@ -258,14 +290,16 @@ class CachePage:
         assert self.phash not in self.pagetable.referenced_pages
         self.pagetable.referenced_pages[self.phash] = self
         self.prev_hash = None
+        self.salt_hash = None
         self.kv_position = 0
 
 
 class Sequence:
 
-    def __init__(self, ids: torch.Tensor, seq_ids: torch.Tensor):
+    def __init__(self, ids: torch.Tensor, seq_ids: torch.Tensor, salt_hash: bytes | None = None):
         self.input_ids = SeqTensor.from_tensor(ids, seq_dim = -1)
         self.sequence_ids = SeqTensor.from_tensor(seq_ids, seq_dim = -1)
+        self.salt_hash = salt_hash
         self.kv_position = 0
         self.page_hashes = None
         self.max_cached_pages = None
@@ -291,8 +325,10 @@ class Sequence:
         self.mtp_carry_hidden = None
 
         # Fork (Generator.recurrent_exact_resume): the state an ended job left that allocate_pages resumed
-        # this sequence from (generator/exact_resume.py), None otherwise
+        # this sequence from (generator/exact_resume.py), None otherwise; and why allocate_pages did not resume
+        # from the state it was given when the page table alone does not say ("shared"), None otherwise
         self.exact_resumed = None
+        self.exact_missed = None
 
 
     def prepare(self, has_prefix_token: bool, max_new_tokens: int, content_hash: bool = False):
@@ -319,7 +355,10 @@ class Sequence:
             # TODO: profile/optimize hash function
             page_ids = self.sequence_ids.torch_slice(i * PAGE_SIZE, (i + 1) * PAGE_SIZE)
             assert page_ids.shape[-1] == PAGE_SIZE
-            r_hash = checksum(page_ids, r_hash)
+            # (the first page of a salted sequence takes the salt digest where a previous hash would be: byte for
+            # byte upstream's tensor_hash_checksum(ids, None, salt_hash), see content_hash_checksum; no salt, no
+            # change)
+            r_hash = checksum(page_ids, r_hash if i > 0 else self.salt_hash)
             self.page_hashes.append(r_hash)
             unique_hashes.add(r_hash)
 
@@ -345,9 +384,12 @@ class Sequence:
         standing in for a checkpoint there, and when the page table resumes exactly the pages before the
         partial one and the state is still kept, the state is returned as the stash to restore and
         exact_resumed set; the caller moves the sequence to the state's position
-        (ExactResume.resume). Otherwise the resume is the regular one.
+        (ExactResume.resume). Otherwise the resume is the regular one: also when the page at exact.p is held by
+        another job too (exact_missed = "shared"), since the resume writes the bank's K/V into it and moves its
+        position back.
         """
         self.exact_resumed = None
+        self.exact_missed = None
         if self.max_cached_pages is None:
             page_hashes = self.page_hashes
         else:
@@ -374,8 +416,15 @@ class Sequence:
         # (fork, content hashing: pages restored from a tier take this sequence's ids, see PageTable.allocate_pages)
         own_kw = {"own_ids": self.sequence_ids} if self.content_hash else {}
         self.allocated_pages, self.kv_position, cached_pages, non_sequential_pages = \
-            pagetable.allocate_pages(page_hashes, new_unique_pages, recurrent_pages, protected_hashes, restore_limit,
-                                     **own_kw)
+            pagetable.allocate_pages(
+                page_hashes,
+                new_unique_pages,
+                recurrent_pages,
+                protected_hashes,
+                restore_limit,
+                salt_hash = self.salt_hash,
+                **own_kw,
+            )
 
         # A page's hash fixes its whole chain, so every sequence that claims the page computes the same flag
         for i, page in enumerate(self.allocated_pages):
@@ -389,8 +438,16 @@ class Sequence:
         # is left, start from the beginning. The pages after the resume point stay allocated, and the replay
         # prefill writes them again, as it does when the page table limits the prefix to the last checkpoint.
         stashed_recurrent_state = None
-        if recurrent_cache is not None and exact is not None and cached_pages == exact.p and \
-                exact.gone(pagetable) is None:
+        resume_exact = recurrent_cache is not None and exact is not None and cached_pages == exact.p and \
+            exact.gone(pagetable) is None
+        if resume_exact and self.allocated_pages[exact.p].ref_count != 1:
+            # Fork: the page the partial page's K/V goes into is another live job's too (found by its hash,
+            # complete: a conversation that went on past the state's end, with this prompt's page there),
+            # with this allocation's reference taken already. The resume would overwrite it with the bank's
+            # copy of a partial page and move its position back under the other job: the regular resume
+            self.exact_missed = "shared"
+            resume_exact = False
+        if resume_exact:
             self.exact_resumed = exact
             stashed_recurrent_state = exact.stashed
         elif recurrent_cache is not None:
@@ -460,9 +517,13 @@ class PageTable:
         }
 
 
-    def checksum(self, ids: torch.Tensor, prev_hash: bytes | None) -> bytes:
+    def checksum(self, ids: torch.Tensor, prev_hash: bytes | None, salt_hash: bytes | None = None) -> bytes:
         """The hash of a page of ids as this generator's jobs compute it (content_hash_checksum with
-        Generator.mm_content_hash on, else upstream's)"""
+        Generator.mm_content_hash on, else upstream's). salt_hash: the page's cache salt digest (CachePage.salt_hash,
+        only ever set on a chain's first page), taken where prev_hash is None: byte for byte upstream's
+        tensor_hash_checksum(ids, None, salt_hash) (see content_hash_checksum)"""
+        if prev_hash is None:
+            prev_hash = salt_hash
         if getattr(self.generator, "mm_content_hash", False):
             return content_hash_checksum(ids, prev_hash)
         return tensor_hash_checksum(ids, prev_hash)
@@ -679,7 +740,8 @@ class PageTable:
         recurrent_pages: list[int] | None,
         protected_hashes: set | None = None,
         restore_limit: int | None = None,
-        own_ids: SeqTensor | None = None
+        salt_hash: bytes | None = None,
+        own_ids: SeqTensor | None = None,
     ):
         """
         Allocate physical cache pages for one sequence.
@@ -738,6 +800,7 @@ class PageTable:
                 else:
                     op = next_evictable()
                     op.add_ref_clear(self.access_serial, h)
+                    op.salt_hash = salt_hash if lp == 0 else None
                     tier = self.cpu_tier
                     if tier is not None and (restore_limit is None or lp < restore_limit):
                         entry = None
@@ -771,7 +834,9 @@ class PageTable:
             # preceding page completes during generation, but when a requeued job resumes on a fully cached
             # prompt that moment lies in the previous round, and without the link every requeue round would
             # start a new root, fragmenting the sequence's chain for eviction and defragmentation purposes.
-            if prev is not None and prev.kv_position == PAGE_SIZE:
+            if prev is None:
+                op.salt_hash = salt_hash
+            elif prev.kv_position == PAGE_SIZE:
                 op.prev_hash = prev.phash
             allocated_pages.append(op)
             prev = op
@@ -972,15 +1037,21 @@ class PageTable:
             hashes.add(page.phash)
         p_assert(len(hashes) == self.max_pages)
 
-        # Check individual hashes
+        # Check individual hashes and salt_hash invariants
         for page in self.all_pages:
+            if page.prev_hash is not None:
+                p_assert(page.salt_hash is None)
             if page.kv_position == PAGE_SIZE and page.phash[:8] != b'\x00\x00\x00\x00\x00\x00\x00\x00':
-                h = self.checksum(page.sequence, page.prev_hash)
+                h = self.checksum(page.sequence, page.prev_hash, page.salt_hash)
                 p_assert(page.phash == h)
 
         # Check job sequences
         for job in active_jobs:
             for seq in job.sequences:
+                if seq.allocated_pages:
+                    p_assert(seq.allocated_pages[0].salt_hash == seq.salt_hash)
+                    for page in seq.allocated_pages[1:]:
+                        p_assert(page.salt_hash is None)
                 k, j = 0, 0
                 while j < seq.kv_position:
                     i, j = j, min(j + PAGE_SIZE, seq.kv_position)
@@ -1196,6 +1267,7 @@ class PageTable:
                     buffer = get_buffer(cache[0].shape, cache.device, cache.dtype)
                     all_rotations = get_all_rotations(cache.device)
                     ext.cache_rotate(cache, all_rotations, buffer)
+                c.pages_rewritten()
 
         # Write new page indices
         for page in self.all_pages:

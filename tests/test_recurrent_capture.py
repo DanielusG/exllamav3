@@ -646,3 +646,262 @@ def test_a_job_cancelled_with_a_chunk_half_way_through_the_two_cards_leaves_no_c
     stashed = g.recurrent_cache.get(job.sequences[0].page_hashes[1])
     if stashed is not None:
         assert_holds(stashed, LONG[:2 * PAGE])
+
+
+# --------------------------------------------------------------------------------------------
+#   A short chunk across the boundary (the next turn after an exact resume)
+# --------------------------------------------------------------------------------------------
+
+def test_a_short_chunk_after_an_exact_resume_checkpoints_the_last_page(monkeypatch):
+    """The exact resume starts the next turn's prefill inside a page, so the chunk that crosses the prompt's
+    last page boundary can be a few tokens long. The job asks its modules for a copy at the boundary whatever
+    the chunk's length; the stand-in modules take it (GatedDeltaNet does since its short-pass route, the
+    next test). The checkpoint at that boundary is then the state after the tokens before it, and the capture
+    is complete (before, GatedDeltaNet left a pass shorter than num_v_heads, or a boundary less than
+    conv_kernel_size into the pass, out of it: no checkpoint there, `incomplete` counted)"""
+    import test_exact_resume as XR
+    seen = []
+    orig = RecModule.forward
+
+    def forward(self, x, params):
+        cap = params.get("recurrent_capture")
+        if cap is not None and cap.wants(1, x.shape[-1]):
+            seen.append((x.shape[-1], cap.offset))
+        return orig(self, x, params)
+
+    monkeypatch.setattr(RecModule, "forward", forward)
+    g = XR.make_generator(capture = True)
+    try:
+        first = [100 + (i * 7) % 900 for i in range(2 * PAGE + 251)]     # ends 6 tokens before 768
+        kept = XR.end_turn(g, XR.turn(g, first))
+        assert kept is not None and kept.position == 2 * PAGE + 250
+        seen.clear()
+        stats = dict(g.recurrent_capture_stats)
+        nxt = first + [3 + i % 50 for i in range(20)]
+        job = XR.turn(g, nxt)
+        assert job.sequences[0].exact_resumed is kept
+        lpb = (len(nxt) - 1) // PAGE * PAGE
+        n = len(nxt) - 1 - kept.position
+        assert g.model.passes == [n] and n < 48, "not one short chunk from the exact end"
+        assert seen and set(seen) == {(n, lpb - kept.position)}
+        key, stashed = checkpoint(g, job, lpb)
+        assert stashed is not None, "no checkpoint at the last page boundary"
+        assert stashed["position"] == lpb
+        assert_holds(stashed, nxt[:lpb])
+        assert {k: v - stats[k] for k, v in g.recurrent_capture_stats.items()} == \
+            {"captured": 1, "incomplete": 0, "at_end": 0}
+    finally:
+        g.close()
+
+
+def _source_of(path: str, name: str, cls: str | None = None) -> str:
+    """A function's (or a class's method's) source, dedented to module level"""
+    import ast
+    import textwrap
+    with open(path) as f:
+        src = f.read()
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.ClassDef) and cls is not None and node.name == cls:
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == name:
+                    return textwrap.dedent(ast.get_source_segment(src, item, padded = True))
+        if cls is None and isinstance(node, ast.FunctionDef) and node.name == name:
+            return ast.get_source_segment(src, node)
+    raise AssertionError(f"{cls}.{name} not found in {path}")
+
+
+def _conv_update(mixed_qkv, conv_state, recurrent_slots, conv1d_weight, conv1d_bias, history = False, params = None,
+                 token_major = False, incremental = False):
+    """causal_conv1d_update's contract (its torch reference, conv1d.causal_conv1d_update_function_torch, and the
+    CUDA and Triton kernels): a pass's inputs follow the slot's window of the conv_kernel_size inputs before
+    them, the window is left holding the last conv_kernel_size of the two together (some of the old window when
+    the pass is shorter), and the output is (bsz, seqlen, dim) bf16. Elementwise, so a row's value does not
+    depend on the pass's length"""
+    assert not history and not incremental
+    x = (mixed_qkv.transpose(1, 2) if token_major else mixed_qkv).to(torch.bfloat16)
+    bsz, dim, seqlen = x.shape
+    k = conv1d_weight.shape[-1]
+    out = torch.empty((bsz, seqlen, dim), dtype = torch.bfloat16)
+    for b in range(bsz):
+        slot = int(recurrent_slots[b])
+        y = torch.cat((conv_state[slot, :, :k], x[b]), dim = -1).float()
+        conv_state[slot, :, :k].copy_(y[:, -k:])
+        acc = sum(conv1d_weight[:, j : j + 1].float() * y[:, 1 + j : 1 + j + seqlen] for j in range(k))
+        out[b] = torch.nn.functional.silu(acc).transpose(0, 1)
+    return out
+
+
+def _recurrent_kernel(mixed_qkv, g, beta, pool, out, nk, nv, dk, dv, rows, history, rows_in):
+    """ext.cuda_recurrent_gated_delta_rule (the pass shorter than num_v_heads) on upstream's reference recurrence:
+    each row's state read from its pool row, the final state written back there as the pool stores it"""
+    assert not history
+    bsz, seqlen, _ = mixed_qkv.shape
+    q, k, v = torch.split(mixed_qkv.float(), [nk * dk, nk * dk, nv * dv], dim = -1)
+    for b in range(bsz):
+        r = int(rows[b])
+        o, s = GDR.torch_recurrent_gated_delta_rule(
+            q[b : b + 1].view(1, seqlen, nk, dk), k[b : b + 1].view(1, seqlen, nk, dk),
+            v[b : b + 1].view(1, seqlen, nv, dv), g[b : b + 1].float(), beta[b : b + 1].float(),
+            pool[r, 0].float().unsqueeze(0), True, True)
+        out[b].copy_(o[0])
+        pool[r, 0].copy_(s[0])
+
+
+class _Proj:
+    def __init__(self, w):
+        self.w = w
+
+    def forward(self, x, params, out_dtype = None):
+        y = x.float() @ self.w
+        return y.to(out_dtype) if out_dtype is not None else y
+
+
+class _GatedNorm:
+    def forward(self, x, params, gate = None):
+        return x.float() * torch.sigmoid(gate.float())
+
+
+def _gdn_layer(nv = 48, dk = 4, dv = 4, kc = 4, hidden = 16, seed = 0):
+    """GatedDeltaNet.forward and _forward_chunk, the library's own source, on a stand-in layer of split
+    projections (Qwen3.8's layout) with the extension's kernels in torch: values on a grid of eighths, so every
+    projection is exact whatever the number of rows"""
+    tensor_mod = sys.modules[f"{PKG}.util.tensor"]
+    gdn_src = os.path.join(REPO, "exllamav3", "modules", "gated_delta_net.py")
+    conv_src = os.path.join(REPO, "exllamav3", "modules", "gated_delta_net_fn", "conv1d.py")
+
+    def fused_op_2(b, a, dt_bias, a_log, beta, g, beta_scale):
+        beta.copy_(torch.sigmoid(b.float()) * beta_scale)
+        g.copy_(-torch.exp(a_log.float()) * torch.nn.functional.softplus(a.float() + dt_bias.float()))
+
+    ns = {
+        "torch": torch, "F": torch.nn.functional, "os": os,
+        "ext": types.SimpleNamespace(gated_delta_net_fused_op_2 = fused_op_2),
+        "to2": tensor_mod.to2, "get_for_device": tensor_mod.get_for_device,
+        "_bc_slot_ok": lambda bsz, seqlen: False, "_host_fastpath": False, "_gdn_sub_chunk": 4096,
+        "_proj_dtype": torch.float, "_gate_dtype": torch.float, "_conv_token_major": True,
+        "GDNLayerState": object, "causal_conv1d_update": _conv_update,
+        "gated_delta_rule_fn": GDR.gated_delta_rule_fn,
+    }
+    exec(_source_of(conv_src, "conv_window"), ns)
+    for name in ("forward", "_forward_chunk"):
+        exec(_source_of(gdn_src, name, "GatedDeltaNet"), ns)
+    cls = type("GDN", (), {"forward": ns["forward"], "_forward_chunk": ns["_forward_chunk"]})
+    gen = torch.Generator().manual_seed(seed)
+    grid = lambda *s: torch.randint(-2, 3, s, generator = gen).float() / 8
+    nk = nv
+    fdim = 2 * nk * dk + nv * dv
+    m = cls()
+    m.__dict__.update(
+        num_k_heads = nk, num_v_heads = nv, k_head_dim = dk, v_head_dim = dv, k_dim = nk * dk, v_dim = nv * dv,
+        fdim_qkv = fdim, conv_kernel_size = kc, out_dtype = None, tp_reduce = False, device = torch.device("cpu"),
+        layer_idx = 0, kda = False, bc_split = False, dt_bias_bc = None, qkvz_proj = None, ba_proj = None,
+        multi_qkvz = None, conv1d_weight = grid(fdim, 1, kc), conv1d_bias = None, beta_scale = 1.0,
+        qkv_proj = _Proj(grid(hidden, fdim)), z_proj = _Proj(grid(hidden, nv * dv)), b_proj = _Proj(grid(hidden, nv)),
+        a_proj = _Proj(grid(hidden, nv)), dt_bias = grid(nv), a_log = grid(nv), norm = _GatedNorm(),
+        o_proj = _Proj(grid(nv * dv, hidden)),
+    )
+    m.conv1d_weight_flat = m.conv1d_weight.squeeze(1).contiguous()
+    return m, grid
+
+
+class _GDNState:
+    """The layer state forward reads its rows from (GDNLayerState: a conv window per slot, two pool rows per
+    slot), and the job's recurrent state naming them"""
+
+    def __init__(self, m, grid, slot = 1, parity = 1, pool_dtype = torch.float):
+        self.conv_state = grid(3, m.fdim_qkv, m.conv_kernel_size).to(torch.bfloat16)
+        self.recurrent_state = (grid(6, 1, m.num_v_heads, m.k_head_dim, m.v_head_dim) / 4).to(pool_dtype)
+        self.slot, self.parity = slot, parity
+
+    def get_state_tensors(self):
+        return self.conv_state, self.recurrent_state
+
+    def clone(self):
+        c = object.__new__(_GDNState)
+        c.__dict__.update(self.__dict__, conv_state = self.conv_state.clone(),
+                          recurrent_state = self.recurrent_state.clone())
+        return c
+
+    def params(self, capture = None):
+        rs = types.SimpleNamespace(exported = False, slot = self.slot, parity = self.parity,
+                                   cache = types.SimpleNamespace(get_recurrent_layer = lambda key: self))
+        row = 2 * self.slot + self.parity
+        p = {"recurrent_states": [rs], "recurrent_slots": torch.tensor([self.slot], dtype = torch.int),
+             "recurrent_slots_scan": torch.tensor([row], dtype = torch.int)}
+        if capture is not None:
+            p["recurrent_capture"] = capture
+        return p
+
+
+@pytest.fixture
+def gdn_kernels(monkeypatch):
+    """The scans gated_delta_rule_fn calls, on upstream's reference recurrence: the vendored fla chunk kernel
+    (passes of num_v_heads tokens or more) and the extension's recurrent kernel (shorter ones)"""
+    def chunk(q, k, v, **kw):
+        # (the output in the inputs' dtype, bf16, as the kernel returns it; the state fp32)
+        o, s = reference_fn(q.float(), k.float(), v.float(), kw.pop("g").float(), kw.pop("beta").float(), **kw)
+        return o.to(q.dtype), s
+
+    fla = types.ModuleType(f"{PKG}.vendor.fla")
+    fla.chunk_gated_delta_rule = chunk
+    monkeypatch.setitem(sys.modules, f"{PKG}.vendor", types.ModuleType(f"{PKG}.vendor"))
+    monkeypatch.setitem(sys.modules, f"{PKG}.vendor.fla", fla)
+    monkeypatch.setattr(GDR, "ext", types.SimpleNamespace(cuda_recurrent_gated_delta_rule = _recurrent_kernel))
+
+
+@pytest.mark.parametrize("seqlen, offset", [
+    (21, 6),      # shorter than num_v_heads (48 on Flash-Next): the next turn after an exact resume
+    (21, 2),      # and the boundary less than conv_kernel_size into it
+    (60, 2),      # the chunked scan's length, the boundary inside the conv window's reach
+    (200, 128),   # neither: the copy inside the one call, as before
+])
+@pytest.mark.parametrize("pool_dtype", [torch.half, torch.float], ids = ["fp16_pool", "fp32_pool"])
+def test_gated_delta_net_takes_a_capture_in_a_short_pass_as_a_pass_ending_there_leaves(
+        gdn_kernels, monkeypatch, seqlen, offset, pool_dtype):
+    """GatedDeltaNet.forward (its source, CPU stand-ins for the kernels): a capture at a boundary inside the pass
+    is taken whatever the pass's length and the boundary's place. A pass shorter than num_v_heads (whose scan
+    has no stop at the boundary) or a boundary less than conv_kernel_size into it (whose window starts in the
+    slot's conv window, before the pass) goes through the sub-chunk loop with one cut, at the boundary: the
+    copy is the pool row and window the first part leaves, i.e. those a pass of `offset` tokens from the same
+    state leaves, bit for bit; the window then holds the slot's earlier inputs when offset < conv_kernel_size.
+    The pass's output and final state are those without the capture"""
+    m, grid = _gdn_layer()
+    st = _GDNState(m, grid, pool_dtype = pool_dtype)
+    x = grid(1, seqlen, 16) * 8
+    calls = []
+    orig = m._forward_chunk
+    m._forward_chunk = lambda xs, *a, **k: calls.append((xs.shape[1], k.get("cap") is not None)) or orig(xs, *a, **k)
+    row, slot = 2 * st.slot + st.parity, st.slot
+
+    # A pass that ends at the boundary
+    short = st.clone()
+    m.forward(x[:, :offset].contiguous(), short.params())
+    # A pass without a capture
+    plain = st.clone()
+    y_plain = m.forward(x, plain.params())
+    calls.clear()
+
+    # The pass with the capture
+    capture = CAP.RecurrentCapture(offset, 256)
+    got = st.clone()
+    y = m.forward(x, got.params(capture))
+    assert list(capture.layers) == [id(got)], "the layer took no copy"
+    scan, win = capture.layers[id(got)][1]
+    if seqlen < m.num_v_heads or offset < m.conv_kernel_size:
+        assert calls == [(offset, False), (seqlen - offset, False)], "not cut at the boundary"
+    else:
+        assert calls == [(seqlen, True)]
+    assert scan.dtype == pool_dtype and win.dtype == torch.bfloat16
+    assert torch.equal(scan, short.recurrent_state[row : row + 1]), "not the state a pass ending there stores"
+    assert torch.equal(win, short.conv_state[slot, :, :m.conv_kernel_size]), "not the window a pass ending there leaves"
+    if offset < m.conv_kernel_size:
+        # (the window reaches into the slot's earlier inputs)
+        assert torch.equal(win[:, :m.conv_kernel_size - offset], st.conv_state[slot, :, offset:m.conv_kernel_size])
+    # The rest of the pass: the output and final state without the capture (an fp16 pool rounds the state
+    # where the pass is cut)
+    if pool_dtype == torch.float or not calls[0][0] < seqlen:
+        assert torch.equal(y, y_plain)
+        assert torch.equal(got.recurrent_state, plain.recurrent_state)
+    else:
+        assert torch.allclose(y, y_plain, atol = 2e-2, rtol = 2e-2)
+    assert torch.equal(got.conv_state, plain.conv_state)

@@ -44,6 +44,7 @@ class ExactState:
     tokens: torch.Tensor        # the partial page's tokens with K/V, int64, 1-D, on the host
     slot: int                   # the bank page holding a copy of the partial page's K/V (both caches)
     stashed: dict               # the recurrent state at the end, as PairedState.stash() leaves it
+    salt_hash: bytes | None = None  # the job's cache salt digest (Job(cache_salt), upstream's), None without one
 
     @property
     def n(self) -> int:
@@ -104,6 +105,9 @@ class ExactResume:
         p, n = divmod(kv, PAGE_SIZE)
         page = seq.allocated_pages[p]
         prev_hash = seq.allocated_pages[p - 1].phash if p > 0 else None
+        # Upstream's cache salt: a state on the first page has no previous hash to carry it, so the state keeps
+        # it, and it is part of every match (the same end here, the prompt in find)
+        salt_hash = getattr(job, "salt_hash", None)
         tokens = seq.sequence_ids.torch_slice(p * PAGE_SIZE, kv)[0].to("cpu", torch.long).clone()
         t0 = time.perf_counter()
         stashed = job.recurrent_state.stash()
@@ -111,7 +115,8 @@ class ExactResume:
         # job that resumed from a state: the conversation has moved on past it (a state per conversation)
         superseded = getattr(job, "exact_from", None)
         for k, old in list(self.states.items()):
-            if old is superseded or (old.prev_hash == prev_hash and old.p == p and torch.equal(old.tokens, tokens)):
+            if old is superseded or (old.prev_hash == prev_hash and old.p == p and old.salt_hash == salt_hash and
+                                     torch.equal(old.tokens, tokens)):
                 self._drop(k, "replaced")
         while self.states and (len(self.states) >= self.max_states or not self.free_slots):
             self._drop(next(iter(self.states)), "evicted")
@@ -127,7 +132,8 @@ class ExactResume:
             note_freed(stashed.get("checkpoint_size", 0))
             raise
         self.stats["t_keep"] += time.perf_counter() - t0
-        st = ExactState(prev_hash = prev_hash, p = p, tokens = tokens, slot = slot, stashed = stashed)
+        st = ExactState(prev_hash = prev_hash, p = p, tokens = tokens, slot = slot, stashed = stashed,
+                        salt_hash = salt_hash)
         self.states[self._next] = st
         self._next += 1
         self.stats["kept"] += 1
@@ -172,15 +178,21 @@ class ExactResume:
         The state a job's sequence can resume from: the same page before the partial page (its hash in
         page_hashes, the pages the page table may resume), the partial page's tokens at the start of that
         page of the prompt, and at least one token of the prompt after them for prefill to read (the MTP
-        head's carry, and the last token is the decode's). The longest such state; it becomes the most
-        recently used
+        head's carry, and the last token is the decode's), left by a job of the sequence's cache salt
+        (Sequence.salt_hash, upstream's Job(cache_salt); None with none). The longest such state; it becomes
+        the most recently used
         """
         if len(job.sequences) != 1 or job.embeddings or not self.states:
             return None
         ids = None
         length = len(seq.sequence_ids)
+        # (upstream's cache salt: only a state its own salt left; past the first page the hash of the page before
+        # it carries the salt too, on the first page nothing else does)
+        salt_hash = getattr(seq, "salt_hash", None)
         best_key, best = None, None
         for k, st in self.states.items():
+            if st.salt_hash != salt_hash:
+                continue
             if st.p > len(page_hashes):
                 continue
             if st.p > 0 and page_hashes[st.p - 1] != st.prev_hash:

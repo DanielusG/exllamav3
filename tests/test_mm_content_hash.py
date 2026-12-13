@@ -244,11 +244,16 @@ class Cache:
     def get_all_tensors(self):
         return []
 
+    def pages_rewritten(self, pages = None):
+        """1.7.4's notice of pages rewritten under a layer's VRAM hot cache (defrag, a tier restore): none here"""
+        pass
+
 
 def make_tier(kv: torch.Tensor, max_slots: int = 64):
     """The real CPUPageCache over one host segment, set up as __init__ does for a local (non-TP) cache: the
     copies are synchronous, so there are no stream events"""
     tier = CPU.CPUPageCache.__new__(CPU.CPUPageCache)
+    tier.local_caches = []        # (1.7.4: the local caches a restore tells of the pages it rewrote)
     tier.tp_groups = []
     tier.tp = False
     tier.segments = [(kv, 0, tuple(kv.shape[1:]), kv.dtype)]

@@ -90,6 +90,7 @@ def _load_stubbed():
     sys.modules[f"{pkg}.util"].profile_opt = lambda *a, **k: None
     sys.modules[f"{pkg}.tokenizer"].MMEmbedding = _Any
     real("constants")
+    stub("util.backend", gfx_arch = lambda device: "")
     stub("util.memory", malloc_trim = lambda: None)
     real("util.lane")
     real("util.device_copy")

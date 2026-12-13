@@ -99,6 +99,7 @@ def _load_stubbed():
     stub("model.forward_cursor", ForwardCursor = _Any)
     stub("generator.pagetable", Sequence = _Any, tensor_hash_checksum = lambda ids, prev: b"",
          content_hash_checksum = lambda ids, prev: b"", random_hash = lambda: b"",
+         cache_salt_hash = lambda salt: None,
          is_content_hash = lambda h: h[:8] != bytes(8), prev_ids = lambda *a, **k: None)
     stub("generator.filter", Filter = _Any)
     stub("generator.loop_detect", LoopDetector = _Any)

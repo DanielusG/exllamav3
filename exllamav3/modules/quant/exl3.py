@@ -4,7 +4,7 @@ from ...model.config import Config
 from .exl3_lib.quantize import frac_k, preapply_had_l_, preapply_had_r_, had_k, had_n
 from ...ext import exllamav3_ext as ext
 from ...util.tensor import g_tensor_cache
-from ...util.backend import INT8_PREFILL_MODE, compute_capability
+from ...util.backend import INT8_PREFILL_MODE, ROCM, compute_capability, gfx_arch
 import os
 from ...util import profile_opt
 
@@ -89,6 +89,7 @@ class LinearEXL3:
         assert self.frac is None or self.mul1, f"{key}: half-integer bitrate {self.K} requires the mul1 codebook"
 
         self._fused_reconstruct = None
+        self._fused_reconstruct_min_rows = 1024
         self.bsz1_xh_args = (self.trellis.device, (1, self.in_features), self.out_dtype)
         # K is the bitrate (int, or float for the half-integer rates); the C++ side decomposes it
         self.bc = ext.BC_LinearEXL3(
@@ -178,8 +179,13 @@ class LinearEXL3:
             return False
         if self.in_features % 128 != 0 or self.out_features % 128 != 0:
             return False
-        if int8_prefill_mode == 1 and compute_capability(self.trellis.device) < (8, 0):
-            return False
+        if int8_prefill_mode == 1:
+            if ROCM:
+                arch = gfx_arch(self.trellis.device)
+                if not arch.startswith(("gfx11", "gfx12")):
+                    return False
+            elif compute_capability(self.trellis.device) < (8, 0):
+                return False
         return True
 
 
@@ -265,10 +271,13 @@ class LinearEXL3:
                 self.in_features % 128 == 0 and self.out_features % 128 == 0
                 and not no_fused_reconstruct
             )
+            # On sm_80+ CUDA, MMA reconstruct_had_slice costs ~1.2x plain reconstruct (vs
+            # ~2.5-4x for the SIMT path on < sm_80 / ROCm), shifting breakeven down to ~128 rows
+            self._fused_reconstruct_min_rows = (
+                128 if (not ROCM and compute_capability(self.trellis.device) >= (8, 0)) else 1024
+            )
 
-        # The fused kernel costs ~4x plain reconstruct (k*n-proportional) while the saved
-        # had launches scale with rows*(k+n); breakeven is rows ~400-900 across shapes
-        use_fused = self._fused_reconstruct and rows >= 1024
+        use_fused = self._fused_reconstruct and rows >= self._fused_reconstruct_min_rows
 
         if use_fused:
             xh = x
@@ -411,7 +420,6 @@ class LinearEXL3:
     @staticmethod
     def tp_import_split(local_context, exported, plan, split):
         consumer = local_context["consumer"]
-        device = local_context["device"]
         id_suh = exported["suh"]
         id_svh = exported["svh"]
         id_trellis = exported["trellis"]
@@ -465,7 +473,6 @@ class LinearEXL3:
     @staticmethod
     def tp_import_split_n(local_context, exported, plan, splits, dbg = False):
         consumer = local_context["consumer"]
-        device = local_context["device"]
         id_suh = exported["suh"]
         id_svh = exported["svh"]
         id_trellis = exported["trellis"]

@@ -1107,10 +1107,17 @@ def test_the_library_still_stages_what_the_hold_copies():
     assert "self.spec_shape = (bsz, seqlen, 1)" in staged
     for t in ("spec_conv", "spec_beta", "spec_g"):
         assert f"self.{t}[:n]" in staged
-    replay = _method_source(gdn, "GDNLayerState", "replay_job")
-    assert "assert self.spec_shape == spec_shape" in replay
+    # The replay (since 1.7.4 one extension call over every layer, from a record of each layer's buffer
+    # addresses, rewind_layer) reads the staging buffers the layer state holds at the rewind: the record is
+    # keyed by those buffers, so the copies _stagger_sample swaps in are what it addresses
+    replay = _method_source(gdn, "GDNLayerState", "rewind_layer")
     for t in ("spec_conv", "spec_beta", "spec_g"):
         assert f"self.{t}.data_ptr()" in replay
+    assert "key = (self.spec_conv, self.spec_beta, self.spec_g)" in replay
+    assert "k[0] is key[0] and k[1] is key[1] and k[2] is key[2]" in replay
+    with open(gdn) as f:
+        rewinds = f.read()
+    assert "l.spec_shape == spec_shape" in rewinds and "rewind_layers.append(l.rewind_layer())" in rewinds
     assert "self.device = device" in _method_source(gdn, "GDNLayerState", "alloc")
     stagers = []
     for root, _, files in os.walk(mods):

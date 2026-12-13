@@ -32,9 +32,10 @@ once in REFRESH x MAX_BACKOFF steps once it is known.
 With a fixed cost per row (Generator(draft_window = "linear"), draft_row_cost r) the same choice
 is made against a model in place of the measured curve: T(n, W) = 1 + r x (n x (1 + W) - 1), the
 step's time relative to a step of one row, each row the verification pass takes past the first
-costing r of it; and the windows that would take more than ROWS_MAX rows (the decode paths' fast
-kernels: fused MoE decode, hyperconnections, the attention graph's batch) are not allowed, since
-no measure shows that cliff. Nothing is explored and nothing can go stale: only the confidence
+costing r of it; and the windows that would take more than ROWS_MAX rows are not allowed, since no
+measure shows that cliff: the hyperconnections' fused decode pair stops at 8 rows
+(GatedResidual.FUSED_MAX_R; their launch fold, HC_FOLD_MAX_R, too on CUDA), while since 1.6.9 the
+fused MoE decode and the attention and GDN graph slots take up to DECODE_MAX_BSZ = 32. Nothing is explored and nothing can go stale: only the confidence
 calibrator learns. Steps are still timed (the curve in the stats holds the windows it took, for
 reading; the choice never uses it). The default r is what the cards gave on 2026-11-27 with
 Flash-Next, one request at 8-18k context, the windows forced in turn: 25.6, 32.7, 42.8, 52.1 ms for
@@ -66,8 +67,9 @@ REFRESH_GAP = 32
 # Explorations of a window during the warm-up that may give no usable sample (the jobs changed in
 # the meantime) before it is left to the refreshes
 MAX_ATTEMPTS = 24
-# draft_window = "linear": rows the decode paths' fast kernels serve (jobs x (1 + W)), and the
-# default cost of a row past the first relative to a one-row step (see the module's docstring)
+# draft_window = "linear": rows (jobs x (1 + W)) the hyperconnections' fused decode pair serves
+# (GatedResidual.FUSED_MAX_R = 8; the MoE decode and the decode graphs take up to 32 since 1.6.9), and
+# the default cost of a row past the first relative to a one-row step (see the module's docstring)
 ROWS_MAX = 8
 ROW_COST = 0.35
 

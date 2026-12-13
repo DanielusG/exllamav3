@@ -100,7 +100,7 @@ def test_the_variable_is_read_once_by_the_tuning_object():
     assert any(isinstance(n, ast.Constant) and n.value == VAR for n in ast.walk(init))
     assert any(isinstance(n, ast.Constant) and n.value == MIN_VAR for n in ast.walk(init))
     host = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MoeCpuHost")
-    for name in ("submit_prefill", "_stream_threshold"):
+    for name in ("submit_prefill", "begin_prefill", "_stream_threshold"):
         fn = next(n for n in host.body if isinstance(n, ast.FunctionDef) and n.name == name)
         assert "environ" not in ast.unparse(fn)
     # The generator does not read it: it asks the hosts
@@ -164,8 +164,10 @@ def recording_host(monkeypatch, beside_t = 0, card_t = CARD_T, min_rows = 1):
     h.beside_stats = {k: list(v) for k, v in STATS0.items()} if beside_t else None
     h.calls = []
     h._ensure_stream_state = lambda device: {"stream_t": card_t}
-    h._submit_prefill_streamed = lambda layer, y, sel, w, spec, streamed, st, *rest: \
-        h.calls.append(("streamed", list(streamed))) or "streamed"
+    # (1.7.4: the streamed path in two phases; submit_prefill runs both)
+    h._prepare_prefill_streamed = lambda layer, y, sel, w, spec, streamed, st, *rest: \
+        h.calls.append(("streamed", list(streamed))) or "state"
+    h.finish_prefill = lambda state, out_ext = None: "streamed"
     h.submit = lambda layer, y, sel, w: h.calls.append(("cpu", None)) or "cpu"
     return h
 

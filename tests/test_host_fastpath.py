@@ -856,13 +856,15 @@ def test_an_entry_made_again_by_another_thread():
     gtc = ON.tensor.g_tensor_cache
     model = ToyModel(ON)
     site = model.blocks[0][0]
-    # (three rows: one or two take the plain apply_, which defers into the next mix's fold)
+    # (a site that applies in place: with 1.7.4 every decode row count of a folding site takes the plain
+    # apply_, which defers into the next mix's fold; export_state_layers turns the deferral off)
+    nofold = lambda: {"export_state_layers": {-1}}
     x = torch.ones((1, 3, H, D))
     for _ in range(2):
         p, _, y = site.mix(x, {})
     xw_key = ("gr_apply_xw", x.device, 3, H, D, 0)
-    site.apply_(x, y.float(), p, None, {})
-    site.apply_(x, y.float(), p, None, {})
+    site.apply_(x, y.float(), p, None, nofold())
+    site.apply_(x, y.float(), p, None, nofold())
     xw_old = gtc.fast_views[xw_key][1]
     for tag, n in (("gr_mix_mixed", 3 * D), ("gr_mix_post", 3 * H), ("gr_apply_xw", 3 * H * D)):
         key = [k for k in gtc.cache if k.endswith("/" + tag)][0]
@@ -873,7 +875,7 @@ def test_an_entry_made_again_by_another_thread():
     p2, _, y2 = site.mix(x, {})
     assert y2.data_ptr() == gtc.cache[[k for k in gtc.cache if k.endswith("/gr_mix_mixed")][0]][1].data_ptr()
     assert p2.data_ptr() == gtc.cache[[k for k in gtc.cache if k.endswith("/gr_mix_post")][0]][1].data_ptr()
-    params = {}
+    params = nofold()
     site.apply_(x, y2.float(), p2, None, params)
     xw_new = params["gr_weighted"][2]
     assert xw_new is not xw_old

@@ -33,6 +33,9 @@ _conv_token_major = os.environ.get("EXL3_GDN_CONV_TOKEN_MAJOR", "1") != "0"
 # at import: the fused decode path records a speculative pass's shape for the rewind without
 # taking the staging views it does not use (GDNLayerState.staged_shape)
 _host_fastpath = os.environ.get("EXL3_HOST_FASTPATH", "0") not in ("", "0")
+# Prefill internal sub-chunk size (tokens across batch) for bounding projection/conv/norm scratch
+# on large chunks (e.g. 32k -> 8x4k); 0 disables
+_gdn_sub_chunk = int(os.environ.get("EXL3_PREFILL_SUB_CHUNK", "4096"))
 from ..model.model_tp_shared import TPTensorWrapper
 from .gated_delta_net_fn import causal_conv1d_update, conv_window, gated_delta_rule_fn
 from ..cache.recurrent import (
@@ -61,31 +64,25 @@ def _rewind_layers(layers, slot: int, last_history: int, num_tokens: int,
     state after the accepted prefix is rebuilt by replaying the scan over the staged inputs of
     that pass (batched_scan_replay, one launch per device and kernel geometry). A rewind of the
     whole pass (prefix 0) never happens: the first token of a pass is always kept"""
-    prefix = last_history + 1 - num_tokens
-    replay = last_history > 0 and num_tokens > 0
-    if replay:
-        assert spec_shape is not None and spec_row is not None, \
-            "GDN rewind: history was recorded but the pass staged no scan inputs to replay"
-    conv_by_device = {}
-    replay_by_key = {}
+    rewind_layers = []
     for l in layers:
-        if isinstance(l, GDNLayerState):
-            # l.device may be a plain string ("cuda:0") in some TP contexts rather than a
-            # torch.device, so normalize rather than assume a .index attribute
-            device_index = torch.device(l.device).index
-            cj = l.rewind_conv_job(slot, last_history, num_tokens)
-            if cj is not None:
-                conv_by_device.setdefault(device_index, []).append(cj)
-            if replay:
-                key = (device_index,) + l.scan_geometry()
-                replay_by_key.setdefault(key, []).append(
-                    l.replay_job(spec_row, prefix, spec_shape, base_row, scratch_row))
-        else:
+        if not isinstance(l, GDNLayerState):
             l.rewind(slot, last_history, num_tokens)
-    for device_index, jobs in conv_by_device.items():
-        ext.batched_conv_rewind(jobs, device_index)
-    for (device_index, kind, nk, nv, dk, dv, state_half), jobs in replay_by_key.items():
-        ext.batched_scan_replay(jobs, device_index, kind, nk, nv, dk, dv, state_half)
+        elif last_history > 0:
+            assert num_tokens == 0 or l.spec_shape == spec_shape, \
+                f"GDN replay: staged inputs are from a pass of shape {l.spec_shape}, rewind expects {spec_shape}"
+            rewind_layers.append(l.rewind_layer())
+    if rewind_layers:
+        if num_tokens > 0:
+            assert spec_shape is not None and spec_row is not None, \
+                "GDN rewind: history was recorded but the pass staged no scan inputs to replay"
+            bsz, seqlen, tstride = spec_shape
+            row = spec_row
+        else:
+            bsz, seqlen, tstride = spec_shape if spec_shape is not None else (0, 0, 1)
+            row = spec_row if spec_row is not None else 0
+        ext.rewind_recurrent_layers(rewind_layers, slot, last_history, num_tokens, row, bsz, seqlen, tstride,
+                                    base_row, scratch_row)
 
 
 def mp_cache_recurrent_rewind(local_context: dict, cache_id: int, slot: int, last_history, num_tokens,
@@ -199,7 +196,9 @@ class GDNState:
             if not self.cache.model.loaded_tp:
                 _rewind_layers(self.cache.get_all_recurrent_layers().values(), *args)
             else:
-                self.cache.model.tp_dispatch_all(mp_cache_recurrent_rewind, (id(self.cache),) + args)
+                # Queue the rewind to ride along on the next forward_tp/prefill_tp (or flush before
+                # any other TP recurrent-cache RPC), avoiding a dedicated pipe round-trip every step
+                self.cache.model.tp_pending_rewinds.append((id(self.cache),) + args)
             # The scratch row now holds the committed state: the whole pass, or the replayed
             # accepted prefix. It becomes the base row
             self.parity = 1 - self.parity
@@ -323,6 +322,7 @@ class GDNLayerState:
         self.spec_g = torch.empty((rows, self.g_width), dtype = torch.float, device = "meta")
         # (bsz, tokens, token stride) of the pass the staging buffers currently hold
         self.spec_shape = None
+        self._rewind_layer = None
         self.device = None
         self.max_history = max_history
         self.max_batch_size = max_batch_size
@@ -360,6 +360,7 @@ class GDNLayerState:
         self.conv_state.zero_()
         self.recurrent_state.zero_()
         self.spec_shape = None
+        self._rewind_layer = None
         self.device = device
 
 
@@ -370,6 +371,7 @@ class GDNLayerState:
         self.spec_beta = torch.empty_like(self.spec_beta, device = "meta")
         self.spec_g = torch.empty_like(self.spec_g, device = "meta")
         self.spec_shape = None
+        self._rewind_layer = None
         self.device = None
 
 
@@ -429,62 +431,49 @@ class GDNLayerState:
         )
 
 
-    def scan_geometry(self):
-        """(kind, num_k_heads, num_v_heads, k_head_dim, v_head_dim, state_half): the replay
-        kernel's selection; every job of one batched_scan_replay launch shares it"""
-        m = self.module
-        kind = 2 if getattr(m, "kda", False) else (1 if getattr(m, "mamba2", False) else 0)
-        return kind, m.num_k_heads, m.num_v_heads, m.k_head_dim, m.v_head_dim, self.recurrent_state.dtype == torch.half
+    def rewind_layer(self):
+        """Addresses and geometry of this layer's buffers for ext.rewind_recurrent_layers, which a rewind calls over
+        every recurrent layer of the model: the torch accessors cost several us per layer, so they're read once per
+        allocation. Built on the first rewind, since Mamba2 allocates its skip scales after the state
 
-
-    def rewind_conv_job(self, slot: int, last_history: int, num_tokens: int):
-        """Job descriptor for the batched conv-state rewind kernel (ext.batched_conv_rewind),
-        computed without performing any copy. Addresses are integer arithmetic on the base
-        pointer: a rewind touches every GDN layer of the model, and indexing views cost ~10 us
-        per layer in Python."""
-        if last_history == 0:
-            return None
-        assert 0 <= num_tokens <= last_history, \
-            f"GDN conv rewind: {num_tokens} tokens outside the recorded history of {last_history}"
-        cs = self.conv_state
-        cdim = self.module.conv_kernel_size
-        p = cs.shape[-1] - num_tokens
-        es = cs.element_size()
-        base = cs.data_ptr() + slot * cs.stride(0) * es
-        return ext.ConvRewindJob(
-            base + (p - cdim) * cs.stride(2) * es,
-            base,
-            cs.shape[1],
-            cdim,
-            cs.stride(1),
-        )
-
-
-    def replay_job(self, spec_row: int, prefix: int, spec_shape: tuple, base_row: int, scratch_row: int):
-        """Job descriptor for the batched scan replay (ext.batched_scan_replay): rerun the scan
-        over the first `prefix` staged tokens of batch row `spec_row` of the last speculative
-        pass, from the pool row `base_row` into `scratch_row`. Same kernel, same inputs, same
-        initial state as that pass, so the result is the state it had after `prefix` tokens"""
-        assert self.spec_shape == spec_shape, \
-            f"GDN replay: staged inputs are from a pass of shape {self.spec_shape}, rewind expects {spec_shape}"
-        bsz, seqlen, tstride = spec_shape
-        assert 1 <= prefix <= seqlen and 0 <= spec_row < bsz
-        # Row-major pass: row b's tokens start at b * seqlen, one row apart; token-major: at b, bsz apart
-        r0 = spec_row * seqlen if tstride == 1 else spec_row
-        rs = self.recurrent_state
-        row_bytes = rs.stride(0) * rs.element_size()
+        Fork: a record is kept per set of staging buffers it addresses (spec_conv, spec_beta, spec_g, by identity),
+        at most two: the staggered decode hands the first card's layer states held copies of a pass's scan inputs
+        for the time of its sampling (Generator._stagger_sample swaps the three attributes), and the rewind then
+        has to replay those, not the live buffers the next group's pass has written since. A record built once
+        from the live buffers would address them whatever the attributes say (FORK.md, staggered decode)"""
+        key = (self.spec_conv, self.spec_beta, self.spec_g)
+        kept = self._rewind_layer
+        if kept is not None:
+            for k, record in kept:
+                if k[0] is key[0] and k[1] is key[1] and k[2] is key[2]:
+                    return record
         m = self.module
         D = getattr(m, "d_skip_f", None)
-        return ext.ScanReplayJob(
-            self.spec_conv.data_ptr() + r0 * self.spec_conv.stride(0) * self.spec_conv.element_size(),
-            self.spec_g.data_ptr() + r0 * self.spec_g.stride(0) * self.spec_g.element_size(),
-            self.spec_beta.data_ptr() + r0 * self.spec_beta.stride(0) * self.spec_beta.element_size(),
-            rs.data_ptr() + base_row * row_bytes,
-            rs.data_ptr() + scratch_row * row_bytes,
-            D.data_ptr() if D is not None else 0,
-            prefix,
-            tstride,
+        # device may be a plain string ("cuda:0") in some TP contexts
+        record = ext.RewindLayer(
+            device_index = torch.device(self.device).index,
+            conv = self.conv_state.data_ptr(),
+            conv_cols = self.conv_state.shape[-1],
+            conv_k = m.conv_kernel_size,
+            qkv = self.spec_conv.data_ptr(),
+            g = self.spec_g.data_ptr(),
+            beta = self.spec_beta.data_ptr(),
+            qkv_dim = m.fdim_qkv,
+            g_dim = self.g_width,
+            state = self.recurrent_state.data_ptr(),
+            D = D.data_ptr() if D is not None else 0,
+            kind = 2 if getattr(m, "kda", False) else (1 if getattr(m, "mamba2", False) else 0),
+            num_k_heads = m.num_k_heads,
+            num_v_heads = m.num_v_heads,
+            k_head_dim = m.k_head_dim,
+            v_head_dim = m.v_head_dim,
+            state_half = self.recurrent_state.dtype == torch.half,
         )
+        # (at most two records: this one, and the one built last before it; a lookup that finds its record does
+        # not reorder them. The staggered decode holds one set of copies per layer, so the live set and the held
+        # set both stay; a third set, after _stagger_spec is rebuilt, drops the older record, rebuilt if asked)
+        self._rewind_layer = (kept or ())[-1:] + ((key, record),)
+        return record
 
 
     def stash(self, slot, position: int = 0, parity: int = 0):
@@ -792,6 +781,8 @@ class GatedDeltaNet(Module):
 
         self.a_log = None
         self.dt_bias = None
+        self.dt_bias_bc = None
+        self.dt_bias_bc_filled = False
         self.conv1d_weight = None
         self.conv1d_weight_flat = None
         self.conv1d_bias = None
@@ -933,8 +924,17 @@ class GatedDeltaNet(Module):
             self.conv1d_weight_flat is not None and
             self.conv1d_weight_flat.dtype == torch.bfloat16 and
             (self.conv1d_bias is None or self.conv1d_bias.dtype == torch.bfloat16) and
-            self.dt_bias is not None and self.dt_bias.dtype == torch.bfloat16
+            self.dt_bias is not None and self.dt_bias.dtype in (torch.bfloat16, torch.float32)
         )
+
+        # Fused GDN ops read dt_bias as bf16; checkpoints like SenseNova-Loop store it in fp32.
+        # Allocate the bf16 shadow here and fill on first forward (dt_bias may still be deferred).
+        if self.dt_bias is not None and self.dt_bias.dtype != torch.bfloat16:
+            self.dt_bias_bc = torch.empty_like(self.dt_bias, dtype = torch.bfloat16)
+            self.dt_bias_bc_filled = False
+        else:
+            self.dt_bias_bc = None
+            self.dt_bias_bc_filled = True
 
         if is_quantized_split:
             # Merge the small unquantized b/a projections into a single fp16 GEMV. The weights may
@@ -955,7 +955,7 @@ class GatedDeltaNet(Module):
                 self.o_proj.inner.bc,
                 self.ba_weight_t,
                 self.ba_bias,
-                self.dt_bias,
+                self.dt_bias_bc if self.dt_bias_bc is not None else self.dt_bias,
                 self.a_log,
                 self.num_k_heads,
                 nv,
@@ -1082,6 +1082,8 @@ class GatedDeltaNet(Module):
         self.prealloc_qkvz_carrier = None
         self.a_log = None
         self.dt_bias = None
+        self.dt_bias_bc = None
+        self.dt_bias_bc_filled = False
         self.conv1d_weight = None
         self.conv1d_weight_flat = None
         self.conv1d_bias = None
@@ -1276,7 +1278,6 @@ class GatedDeltaNet(Module):
         if self.conv1d_weight_flat is None:
             self.conv1d_weight_flat = self.conv1d_weight.squeeze(1).contiguous()
 
-        conv_token_major = False   # set where the conv reads the projection output in place
 
         # Previous state
         rsg = params.get("recurrent_states")
@@ -1310,14 +1311,21 @@ class GatedDeltaNet(Module):
         cap_end = None
         if cap is not None and cap.wants_end(bsz, seqlen):
             cap, cap_end = None, cap
-        elif cap is not None and not (cap.wants(bsz, seqlen) and cap.offset >= self.conv_kernel_size):
+        elif cap is not None and not cap.wants(bsz, seqlen):
             cap = None
+        # (the pool row and the conv slot a pass of this sequence leaves its state in, as GDNLayerState.stash
+        # reads them: what a capture at the end of a pass, or of a sub-chunk, copies)
+        cap_rows = (2 * rsg[0].slot + getattr(rsg[0], "parity", 0), rsg[0].slot) \
+            if (cap is not None or cap_end is not None) else None
 
         def stage(bsz, seqlen):
             # Staging rows (and their record for the rewind) of this pass
             return rsl.staged_step_views(bsz, spec_step) if spec_step is not None else rsl.staged_views(bsz, seqlen)
 
-        # Deferred fill of the merged b/a projection (weights are materialized by now)
+        # Deferred fill of the bf16 dt_bias shadow and merged b/a projection (weights are materialized by now)
+        if self.dt_bias_bc is not None and not self.dt_bias_bc_filled:
+            self.dt_bias_bc.copy_(self.dt_bias)
+            self.dt_bias_bc_filled = True
         if self.bc_split and not self.ba_weight_filled and self.kda:
             self.dt_bias_bc.copy_(self.dt_bias)
             self.kda_b_t.copy_(self.b_proj.inner.get_weight_tensor().T)
@@ -1367,6 +1375,113 @@ class GatedDeltaNet(Module):
                 self.tp_collect(params["backend"], y)
             return to2(y, out_dtype, self.out_dtype)
 
+        # Torch path. Subdivide long prefill chunks into bounded row blocks carrying the conv and
+        # recurrent states across blocks so projection/conv/norm scratch stays flat above the
+        # sub-chunk size while keeping identical math (FLA scan already sub-chunks at 2048).
+        sub = _gdn_sub_chunk
+        subdivide = (
+            sub > 0 and bsz * seqlen > sub and seqlen > 1 and
+            not save_history and not spec_step and
+            "capture" not in params and "capture_sens" not in params
+        )
+        # Fork: a capture the one call cannot take inside its rows -- a pass shorter than num_v_heads (the
+        # recurrent kernel runs it, with no stop at the boundary), or a boundary less than conv_kernel_size
+        # into the pass (its conv window starts in the conv state, before these rows) -- goes through the
+        # sub-chunk loop below with one cut, at the boundary: the first call's end state and window are the
+        # boundary's, as for a pass that ended there. A short chunk across the prompt's last page boundary
+        # (the next turn after an exact resume) left no checkpoint there before
+        cap_cut = cap is not None and (seqlen < self.num_v_heads or cap.offset < self.conv_kernel_size)
+        if cap_cut and ("capture" in params or "capture_sens" in params):
+            cap = cap_cut = None
+        if subdivide or cap_cut:
+            sub_seq = max(1, sub // bsz) if subdivide else seqlen
+            if not save_state:
+                # Carry temporary per-call state across sub-chunks for stateless forwards / autosplit_measure
+                conv_state = torch.zeros(
+                    (bsz, self.fdim_qkv, self.conv1d_weight_flat.shape[-1]),
+                    dtype = torch.bfloat16,
+                    device = self.device,
+                )
+                recurrent_state = torch.zeros(
+                    (bsz, 1, self.num_v_heads, self.k_head_dim, self.v_head_dim),
+                    dtype = torch.float,
+                    device = self.device,
+                )
+                recurrent_slots = torch.arange(bsz, dtype = torch.int32, device = self.device)
+                slots_scan = recurrent_slots
+            # Fork: with a recurrent capture (bsz 1) the sub-chunks are cut at its boundary as well, so the
+            # boundary is a sub-chunk's end: the state and conv window that sub-chunk leaves in the pool are
+            # the state at the boundary, as a pass that ended there leaves them (copied as a capture at a
+            # pass's end copies them). A capture at the chunk's end goes with the last sub-chunk. (With
+            # cap_cut alone, sub_seq is the whole pass: two calls, cut at the boundary)
+            split = cap.offset if cap is not None else None
+            if split is None:
+                ranges = [(t0, min(t0 + sub_seq, seqlen)) for t0 in range(0, seqlen, sub_seq)]
+            else:
+                ranges = [(t0, min(t0 + sub_seq, split)) for t0 in range(0, split, sub_seq)] + \
+                         [(t0, min(t0 + sub_seq, seqlen)) for t0 in range(split, seqlen, sub_seq)]
+            out = None
+            for t0, t1 in ranges:
+                xs = x[:, t0:t1]
+                if not xs.is_contiguous():
+                    xs = xs.contiguous()
+                sub_end = cap if (cap is not None and t1 == split) else (cap_end if t1 == seqlen else None)
+                osub = self._forward_chunk(
+                    xs, params,
+                    conv_state, recurrent_state, recurrent_slots, slots_scan, None,
+                    True, False, False, None, stage,
+                    rsl = rsl, cap_end = sub_end, cap_rows = cap_rows,
+                )
+                if out is None:
+                    out = torch.empty((bsz, seqlen, osub.shape[-1]), dtype = osub.dtype, device = osub.device)
+                out[:, t0:t1].copy_(osub)
+                del osub
+            x = out
+        else:
+            x = self._forward_chunk(
+                x, params,
+                conv_state, recurrent_state, recurrent_slots, slots_scan, slots_scan_in,
+                save_state, save_history, scan_history, spec_step, stage,
+                rsl = rsl, cap = cap, cap_end = cap_end, cap_rows = cap_rows,
+            )
+
+        # TP reduction
+        if self.tp_reduce:
+            self.tp_collect(params["backend"], x)
+
+        return to2(x, out_dtype, self.out_dtype)
+
+
+    def _forward_chunk(
+        self,
+        x: torch.Tensor,
+        params: dict,
+        conv_state,
+        recurrent_state,
+        recurrent_slots,
+        slots_scan,
+        slots_scan_in,
+        save_state: bool,
+        save_history: bool,
+        scan_history: bool,
+        spec_step,
+        stage,
+        rsl = None,
+        cap = None,
+        cap_end = None,
+        cap_rows: tuple | None = None,
+    ) -> torch.Tensor:
+        """
+        The torch path over x's rows. Fork (cache/recurrent_capture.py): cap, a capture at cap.offset
+        strictly inside these rows (the scan stops there, the conv window is read off the inputs), only for
+        rows the chunked scan runs (num_v_heads or more) and an offset of conv_kernel_size or more (forward
+        sends any other capture through its sub-chunk loop, as a cap_end);
+        cap_end, a capture at the end of these rows (the pool row and conv window they leave, cap_rows =
+        (pool row, conv slot), copied after the scan); rsl, the layer state a capture is taken for
+        """
+        bsz, seqlen, _ = x.shape
+        conv_token_major = False
+
         # Torch path. A speculative pass writes its scan inputs (conv output, beta, g) into the
         # cache's staging buffers for the rewind's replay; the gates are produced there directly,
         # the conv output is copied in
@@ -1391,7 +1506,7 @@ class GatedDeltaNet(Module):
 
             ext.gated_delta_net_fused_op(
                 qkvz, ba,
-                self.dt_bias,
+                self.dt_bias_bc if self.dt_bias_bc is not None else self.dt_bias,
                 self.a_log,
                 mixed_qkv, z, beta, g,
                 self.num_k_heads,
@@ -1467,7 +1582,7 @@ class GatedDeltaNet(Module):
 
             ext.gated_delta_net_fused_op_2(
                 b, a,
-                self.dt_bias,
+                self.dt_bias_bc if self.dt_bias_bc is not None else self.dt_bias,
                 self.a_log,
                 beta, g,
                 self.beta_scale
@@ -1525,16 +1640,16 @@ class GatedDeltaNet(Module):
             on_split = on_split,
         )
         del mixed_qkv, beta, g
-        # (a pass the chunked scans did not run, shorter than num_v_heads, has no state at the boundary:
-        # the layer is then missing from the capture, and the record takes no checkpoint)
+        # (forward hands cap only to rows the chunked scan runs, which calls on_split; were it not called,
+        # the layer would be missing from the capture, and the record would take no checkpoint)
         if cap is not None and cap_scan:
             cap.take(rsl, (cap_scan[0], cap_conv))
         # A capture at the pass's end: the pool row and the conv window this pass leaves, as GDNLayerState.stash
         # reads them, copied on this stream before a later pass of the job can reach them
         if cap_end is not None:
-            row = 2 * rsg[0].slot + getattr(rsg[0], "parity", 0)
+            row, slot = cap_rows
             cap_end.take(rsl, (recurrent_state[row : row + 1].clone(),
-                               conv_state[rsg[0].slot, :, :self.conv_kernel_size].clone()))
+                               conv_state[slot, :, :self.conv_kernel_size].clone()))
 
         # Norm
         core_attn_out = self.norm.forward(core_attn_out, params, gate = z)
@@ -1542,13 +1657,7 @@ class GatedDeltaNet(Module):
         del z
 
         # Output projection
-        x = self.o_proj.forward(core_attn_out, params)
-
-        # TP reduction
-        if self.tp_reduce:
-            self.tp_collect(params["backend"], x)
-
-        return to2(x, out_dtype, self.out_dtype)
+        return self.o_proj.forward(core_attn_out, params)
 
 
     @override
@@ -1678,7 +1787,6 @@ class GatedDeltaNet(Module):
         v_head_dim = exported["kwargs"]["v_head_dim"]
         G = exported["num_kv_group"]
         global_num_k_heads = exported["num_k_heads"]
-        global_num_v_heads = exported["num_v_heads"]
         device = local_context["device"]
         first, last, unit = plan[key]
         assert unit == "K-heads"

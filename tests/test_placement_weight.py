@@ -10,7 +10,7 @@ histogram it is given, as exl3_moe_split_issue_fused does), and the layer's swap
 instead of made.
 
 Where a selection is counted is decided by the batch's rows, as the module decides its path:
-a batch of at least the host's stream_min_rows rows (submit_prefill, the streamed path) is
+a batch of at least the host's stream_min_rows rows (begin_prefill, the streamed path) is
 prefill-size, from whichever thread; every smaller one takes a decode-size path (the fused
 issue, or the copy path when that declines or is switched off) and counts in _split_hist.
 """
@@ -100,6 +100,17 @@ class Host:
     def submit_prefill(self, layer_idx, y, sel_cpu, w):
         self.calls.append(("prefill", sel_cpu.clone()))
         return torch.zeros(y.shape[0], 1)
+
+    # 1.7.4: the split's prefill-size batches read the layer's spec (a unified histogram of the GPU-
+    # and CPU-resident picks when the layer can stream; not here, with no expert size) and go
+    # through begin_prefill, whose deferred half cpu_split_combine collects
+    specs = [dict(expert_bytes = None, num_experts = 0)] * 64
+    wslot_size = 0
+    aux = {}
+
+    def begin_prefill(self, layer_idx, y, sel_cpu, w, precomputed_counts = None, defer_compute = True):
+        self.calls.append(("prefill", sel_cpu.clone()))
+        return torch.zeros(y.shape[0], 1), None
 
     def promo_drain(self):
         # (1.6.9: the unload waits for the promotions the host has under way; none here)
