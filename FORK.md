@@ -193,18 +193,21 @@ What 1.7.5-1.7.6 bring that matters here:
   first split module; `_split_swap_tick` now takes the rows from the submit.
 - *The overnight exact check* took weight 1 for the switch off; it records None when the variable
   is unset (`exact_check_child.py`), and 1 counts as a switch on.
+- *A checkpoint read back from a pending disk write kept its deferred release* (upstream's since
+  1.6.2, so production's too with the disk tier; not from the merge): `DiskPageCache.read_state`
+  hands back the stash of a write still queued, the very object, and `RecurrentCache.get_stashed`
+  puts it in RAM again, while the release an earlier eviction of it had deferred stayed
+  registered; when the write landed that release ran and the host pool handed buffers a RAM
+  checkpoint still held to the next stash (a later resume from it read another conversation's
+  state), and its next eviction released them a second time. 819570df only moved when the release
+  runs. Fixed (no switch): `read_state`'s pending branch withdraws the deferred release under the
+  tier's lock, the RAM tier owning the stash again; its next eviction defers the release again
+  while the write is queued, or releases it at once. Tests `tests/test_disk_state_reread.py` (the
+  first fails without the fix: the buffers back in the pool while RAM holds the checkpoint).
 - Documentation: the ring's unfused slot kernels share the eager pool update's token-order sum
   (under the ring); stale `get_bucketed` and `fast_keys` text.
 
 Left as they were, for a decision (none of them comes from the merge):
-- *A checkpoint read back from a pending disk write keeps its deferred release* (upstream's since
-  1.6.2, so production's too with the disk tier): `DiskPageCache.read_state` hands back the stash
-  of a write still queued, the very object, and `RecurrentCache.get_stashed` puts it in RAM again,
-  while the release an earlier eviction of it deferred stays registered; when the write lands that
-  release runs and the host pool reuses buffers a RAM checkpoint still holds (a later resume from
-  it reads another state), and its next eviction releases them a second time. 819570df only moves
-  when the release runs. The fix proposed: in `read_state`'s pending branch, under the lock, drop
-  the deferred release (`_deferred_release.pop(id(st))`), RAM owning the stash again.
 - *SoloSpec's draft writes target pages past what the decode stages* (upstream's, outside the
   fork's page-revert fix; SoloSpec is unused here): a page so written and then reverted goes back
   to another conversation with slots overwritten. Proposed: `forget_revert` over the draft's
@@ -229,7 +232,7 @@ NemoChonk:
 - content-addressed pages: Pixtral's embeddings get digests like any `MMEmbedding`.
 
 Tests, on the development machine without a GPU (2026-12-28; ~4 GB of RAM, few threads): the
-fork's own (`python -m pytest --noconftest tests/test_*.py`) 821 passed, 49 skipped, 3 failed:
+fork's own (`python -m pytest --noconftest tests/test_*.py`) 823 passed, 49 skipped, 3 failed:
 `test_gated_delta_net_takes_a_capture_in_a_short_pass_as_a_pass_ending_there_leaves` with fp32
 pools at (21, 6), (21, 2), (60, 2), which fail the same on `flash-next-1.7.4` there (the output
 projection's BLAS rounding over two row counts, last bit; the states are equal). Six adversarial

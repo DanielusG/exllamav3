@@ -2197,8 +2197,16 @@ class DiskPageCache:
         main thread). None if not on disk or unreadable.
         """
         self.drain_deferred_releases()      # main thread; see _state_written
-        if phash in self.pending_states:
-            return self.pending_states[phash]
+        with self._lock:
+            pending = self.pending_states.get(phash)
+            if pending is not None:
+                # Fork: the stash itself goes back to the recurrent cache. An eviction of its RAM copy deferred
+                # its release to the end of this write (release_after_write); left registered, it would hand
+                # the buffers of a checkpoint held in RAM again back to the pool, for the next stash to
+                # overwrite. Withdrawn here: the next eviction defers it again while the write is queued.
+                # Under the lock, so the writer cannot park it between the test and the withdrawal
+                self._deferred_release.pop(id(pending), None)
+                return pending
         if phash not in self.states:
             return None
         path = self._state_path(phash)
