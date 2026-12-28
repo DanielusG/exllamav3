@@ -93,6 +93,8 @@ def overdue_module(monkeypatch):
     m = MIX.BlockSparseMLP_CPU.__new__(MIX.BlockSparseMLP_CPU)
     m._split_spares = 0
     m._split_submit_rows = 1
+    # (1.7.5, 973cdb93: a prefill-size submit, stream_min_rows rows or more, counts no decode step)
+    m.cpu_host = types.SimpleNamespace(stream_min_rows = 32)
     m._swap_tick_count = 100
     m._split_step_count = 100
     ip = types.SimpleNamespace(moe_cpu_swap_modules = [m], moe_cpu_swap_pending = False)

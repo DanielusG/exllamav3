@@ -761,10 +761,59 @@ class _GatedNorm:
         return x.float() * torch.sigmoid(gate.float())
 
 
-def _gdn_layer(nv = 48, dk = 4, dv = 4, kc = 4, hidden = 16, seed = 0):
+def _trunc_bf16(x: torch.Tensor) -> torch.Tensor:
+    # (the extension's trunc_bf16, despite its name __float2bfloat16_rn: round to nearest even, as torch's
+    # conversion)
+    return x.float().to(torch.bfloat16)
+
+
+def _gdp_ba_gate_op(b, a, dt_bias, a_log, beta, g, P, beta_scale, has_lower_bound, lower_bound):
+    """ext.gdp_ba_gate_op (gdn.cu, gdp_ba_gate_op_kernel): scan step r*P + p of token r, its beta the sigmoid of
+    b[r, h*P + p] times beta_scale, rounded to bf16; its g the token's decay at p = 0, zero at the other steps.
+    The layout is the kernel's; the arithmetic is torch's (the kernel's exp is __expf), which the capture's
+    property does not depend on: both sides of every comparison use these stand-ins"""
+    bsz, seqlen, _ = b.shape
+    H = a.shape[-1]
+    bb = b.float().view(bsz, seqlen, H, P).transpose(2, 3)
+    beta.view(bsz, seqlen, P, H).copy_(_trunc_bf16(torch.sigmoid(bb) * beta_scale))
+    gv = -torch.nn.functional.softplus(a.float() + dt_bias.float()) * torch.exp(a_log.float())
+    if has_lower_bound:
+        gv = gv.clamp(min = lower_bound)
+    gg = torch.zeros((bsz, seqlen, P, H), dtype = torch.float)
+    gg[:, :, 0] = gv
+    g.view(bsz, seqlen, P, H).copy_(gg)
+
+
+def _gdp_steps(conv_raw, Nk, Nv, Hk, Hv, P):
+    """The scan's rows of a Gated DeltaProduct pass (gdn.cu, gdp_expand_qkv_kernel and gdp_expand_conv_kernel):
+    step r*P + p of token r holds the token's q at p = P - 1 (zeros before), key p of each k head
+    (conv_raw[k_dim + (kh*P + p)*Hk + d]) and value p of each v head (conv_raw[k_dim*(1 + P) + (vh*P + p)*Hv + d])"""
+    bsz, seqlen, _ = conv_raw.shape
+    k_dim, v_dim = Nk * Hk, Nv * Hv
+    q = torch.zeros((bsz, seqlen, P, k_dim), dtype = conv_raw.dtype)
+    q[:, :, P - 1] = conv_raw[..., :k_dim]
+    k = conv_raw[..., k_dim : k_dim * (1 + P)].reshape(bsz, seqlen, Nk, P, Hk).transpose(2, 3)
+    v = conv_raw[..., k_dim * (1 + P) :].reshape(bsz, seqlen, Nv, P, Hv).transpose(2, 3)
+    return (q.reshape(bsz, seqlen * P, Nk, Hk), k.reshape(bsz, seqlen * P, Nk, Hk),
+            v.reshape(bsz, seqlen * P, Nv, Hv))
+
+
+def _gdp_expand_qkv(conv_raw, q_exp, k_exp, v_exp, Nk, Nv, Hk, Hv, P):
+    for dst, src in zip((q_exp, k_exp, v_exp), _gdp_steps(conv_raw, Nk, Nv, Hk, Hv, P)):
+        dst.copy_(src)
+
+
+def _gdp_expand_conv(conv_raw, conv_out, Nk, Nv, Hk, Hv, P):
+    q, k, v = _gdp_steps(conv_raw, Nk, Nv, Hk, Hv, P)
+    bsz, T = q.shape[:2]
+    conv_out.copy_(torch.cat((q.reshape(bsz, T, -1), k.reshape(bsz, T, -1), v.reshape(bsz, T, -1)), dim = -1))
+
+
+def _gdn_layer(nv = 48, dk = 4, dv = 4, kc = 4, hidden = 16, seed = 0, P = 1):
     """GatedDeltaNet.forward and _forward_chunk, the library's own source, on a stand-in layer of split
-    projections (Qwen3.8's layout) with the extension's kernels in torch: values on a grid of eighths, so every
-    projection is exact whatever the number of rows"""
+    projections (Qwen3.8's layout; with P > 1 a Gated DeltaProduct layer's, NemoChonk's: q, k and v projections
+    of their own, P keys, values and betas per token) with the extension's kernels in torch: values on a grid of
+    eighths, so every projection is exact whatever the number of rows"""
     tensor_mod = sys.modules[f"{PKG}.util.tensor"]
     gdn_src = os.path.join(REPO, "exllamav3", "modules", "gated_delta_net.py")
     conv_src = os.path.join(REPO, "exllamav3", "modules", "gated_delta_net_fn", "conv1d.py")
@@ -775,12 +824,15 @@ def _gdn_layer(nv = 48, dk = 4, dv = 4, kc = 4, hidden = 16, seed = 0):
 
     ns = {
         "torch": torch, "F": torch.nn.functional, "os": os,
-        "ext": types.SimpleNamespace(gated_delta_net_fused_op_2 = fused_op_2),
+        "ext": types.SimpleNamespace(gated_delta_net_fused_op_2 = fused_op_2, gdp_ba_gate_op = _gdp_ba_gate_op,
+                                     gdp_expand_qkv = _gdp_expand_qkv, gdp_expand_conv = _gdp_expand_conv),
         "to2": tensor_mod.to2, "get_for_device": tensor_mod.get_for_device,
         "_bc_slot_ok": lambda bsz, seqlen: False, "_host_fastpath": False, "_gdn_sub_chunk": 4096,
         "_proj_dtype": torch.float, "_gate_dtype": torch.float, "_conv_token_major": True,
         "GDNLayerState": object, "causal_conv1d_update": _conv_update,
         "gated_delta_rule_fn": GDR.gated_delta_rule_fn,
+        # (1.7.5: runtime LoRA, which these layers never have)
+        "lora_epoch": types.SimpleNamespace(value = 0),
     }
     exec(_source_of(conv_src, "conv_window"), ns)
     for name in ("forward", "_forward_chunk"):
@@ -789,17 +841,25 @@ def _gdn_layer(nv = 48, dk = 4, dv = 4, kc = 4, hidden = 16, seed = 0):
     gen = torch.Generator().manual_seed(seed)
     grid = lambda *s: torch.randint(-2, 3, s, generator = gen).float() / 8
     nk = nv
-    fdim = 2 * nk * dk + nv * dv
+    step = 2 * nk * dk + nv * dv
+    fdim = (1 + P) * nk * dk + P * nv * dv
     m = cls()
     m.__dict__.update(
         num_k_heads = nk, num_v_heads = nv, k_head_dim = dk, v_head_dim = dv, k_dim = nk * dk, v_dim = nv * dv,
         fdim_qkv = fdim, conv_kernel_size = kc, out_dtype = None, tp_reduce = False, device = torch.device("cpu"),
         layer_idx = 0, kda = False, bc_split = False, dt_bias_bc = None, qkvz_proj = None, ba_proj = None,
         multi_qkvz = None, conv1d_weight = grid(fdim, 1, kc), conv1d_bias = None, beta_scale = 1.0,
-        qkv_proj = _Proj(grid(hidden, fdim)), z_proj = _Proj(grid(hidden, nv * dv)), b_proj = _Proj(grid(hidden, nv)),
-        a_proj = _Proj(grid(hidden, nv)), dt_bias = grid(nv), a_log = grid(nv), norm = _GatedNorm(),
-        o_proj = _Proj(grid(nv * dv, hidden)),
+        qkv_proj = _Proj(grid(hidden, fdim)), z_proj = _Proj(grid(hidden, nv * dv)),
+        b_proj = _Proj(grid(hidden, nv * P)), a_proj = _Proj(grid(hidden, nv)), dt_bias = grid(nv),
+        a_log = grid(nv), norm = _GatedNorm(), o_proj = _Proj(grid(nv * dv, hidden)),
+        # (1.7.5: no runtime LoRA; Gated DeltaProduct's updates per token, 1 for Qwen's GDN; split projections
+        # of their own, q_proj, only in a Gated DeltaProduct layer)
+        _lora_epoch = 0, _lora_bc = True, _lora_qkvz = False, num_householder = P, step_qkv_dim = step, q_proj = None,
+        gate_lower_bound = None,
     )
+    if P > 1:
+        m.__dict__.update(qkv_proj = None, q_proj = _Proj(grid(hidden, nk * dk)),
+                          k_proj = _Proj(grid(hidden, nk * dk * P)), v_proj = _Proj(grid(hidden, nv * dv * P)))
     m.conv1d_weight_flat = m.conv1d_weight.squeeze(1).contiguous()
     return m, grid
 
@@ -905,3 +965,111 @@ def test_gated_delta_net_takes_a_capture_in_a_short_pass_as_a_pass_ending_there_
     else:
         assert torch.allclose(y, y_plain, atol = 2e-2, rtol = 2e-2)
     assert torch.equal(got.conv_state, plain.conv_state)
+
+
+@pytest.mark.parametrize("seqlen, offset, sub", [
+    (21, 6, None),     # shorter than num_v_heads, both parts on the recurrent kernel (18 and 45 steps)
+    (21, 2, None),     # and the boundary less than conv_kernel_size into it
+    (30, 10, None),    # cut: the first part on the recurrent kernel (30 steps), the rest chunked (60)
+    (60, 2, None),     # the boundary inside the conv window's reach
+    (60, 20, None),    # one call: the chunked scan on the expanded rows, stopped at step 60 of 180
+    (200, 128, None),  # one call, step 384 of 600
+    (200, 128, 100),   # and scan sub-ranges that do not divide the boundary's steps
+])
+@pytest.mark.parametrize("pool_dtype", [torch.half, torch.float], ids = ["fp16_pool", "fp32_pool"])
+def test_a_gated_delta_product_layer_takes_the_state_after_all_of_the_boundary_s_updates(
+        gdn_kernels, monkeypatch, seqlen, offset, sub, pool_dtype):
+    """NemoChonk's Gated DeltaProduct layers (num_householder 3): the scan runs three steps per token, so the
+    state at a token boundary is the state after three times as many steps. GatedDeltaNet.forward (its source,
+    CPU stand-ins for the gdp kernels written from gdn.cu) takes a capture that is the pool row and window a pass
+    ending at the boundary leaves, bit for bit, on either expansion (q/k/v for the chunked scan, packed rows for
+    the recurrent kernel) and whether or not the pass is cut; the pass's own results are those without it"""
+    P = 3
+    if sub is not None:
+        monkeypatch.setattr(GDR, "_scan_sub_range", sub)
+    m, grid = _gdn_layer(P = P)
+    st = _GDNState(m, grid, pool_dtype = pool_dtype)
+    x = grid(1, seqlen, 16) * 8
+    calls = []
+    orig = m._forward_chunk
+    m._forward_chunk = lambda xs, *a, **k: calls.append((xs.shape[1], k.get("cap") is not None)) or orig(xs, *a, **k)
+    row, slot = 2 * st.slot + st.parity, st.slot
+
+    short = st.clone()
+    m.forward(x[:, :offset].contiguous(), short.params())
+    plain = st.clone()
+    y_plain = m.forward(x, plain.params())
+    calls.clear()
+
+    capture = CAP.RecurrentCapture(offset, 256)
+    got = st.clone()
+    y = m.forward(x, got.params(capture))
+    assert list(capture.layers) == [id(got)], "the layer took no copy"
+    scan, win = capture.layers[id(got)][1]
+    cut = seqlen < m.num_v_heads or offset < m.conv_kernel_size
+    if cut:
+        assert calls == [(offset, False), (seqlen - offset, False)], "not cut at the boundary"
+    else:
+        assert calls == [(seqlen, True)]
+    assert scan.dtype == pool_dtype and win.dtype == torch.bfloat16
+    assert win.shape == (m.fdim_qkv, m.conv_kernel_size)
+    assert torch.equal(scan, short.recurrent_state[row : row + 1]), "not the state a pass ending there stores"
+    assert torch.equal(win, short.conv_state[slot, :, :m.conv_kernel_size]), "not the window a pass ending there leaves"
+    # (the state after the boundary's tokens is not the state after as many steps: the factor is in force)
+    assert not torch.equal(scan, st.recurrent_state[row : row + 1])
+    if offset < m.conv_kernel_size:
+        # (the window reaches into the slot's earlier inputs)
+        assert torch.equal(win[:, :m.conv_kernel_size - offset], st.conv_state[slot, :, offset:m.conv_kernel_size])
+    # The rest of the pass: the output and final state without the capture. Not cut, one call: both exact,
+    # either pool. Cut: the state exact with an fp32 pool (the output projection then runs on two row
+    # counts, whose BLAS rounding can differ in the last bit on some machines), an fp16 pool rounding the
+    # state where the pass is cut
+    if not cut:
+        assert torch.equal(y, y_plain)
+        assert torch.equal(got.recurrent_state, plain.recurrent_state)
+    elif pool_dtype == torch.float:
+        assert torch.allclose(y, y_plain, atol = 1e-5, rtol = 1e-5)
+        assert torch.equal(got.recurrent_state, plain.recurrent_state)
+    else:
+        assert torch.allclose(y, y_plain, atol = 2e-2, rtol = 2e-2)
+    assert torch.equal(got.conv_state, plain.conv_state)
+
+
+def test_the_gated_delta_product_stand_ins_are_the_kernels_layout():
+    """The expansion stand-ins against the kernels' index formulas, element by element (gdn.cu)"""
+    Nk, Nv, Hk, Hv, P, seqlen = 2, 3, 2, 2, 3, 2
+    k_dim, v_dim = Nk * Hk, Nv * Hv
+    fdim = k_dim * (1 + P) + v_dim * P
+    raw = torch.arange(seqlen * fdim, dtype = torch.float).view(1, seqlen, fdim).to(torch.bfloat16)
+    out = torch.empty((1, seqlen * P, 2 * k_dim + v_dim), dtype = torch.bfloat16)
+    _gdp_expand_conv(raw, out, Nk, Nv, Hk, Hv, P)
+    for row_p in range(seqlen * P):
+        r, p = divmod(row_p, P)
+        src = raw[0, r]
+        for j in range(2 * k_dim + v_dim):
+            if j < k_dim:
+                want = src[j] if p == P - 1 else 0
+            elif j < 2 * k_dim:
+                kh, d = divmod(j - k_dim, Hk)
+                want = src[k_dim + (kh * P + p) * Hk + d]
+            else:
+                vh, d = divmod(j - 2 * k_dim, Hv)
+                want = src[k_dim * (1 + P) + (vh * P + p) * Hv + d]
+            assert out[0, row_p, j] == want, (row_p, j)
+    q, k, v = (torch.empty((1, seqlen * P, n, h), dtype = torch.bfloat16) for n, h in ((Nk, Hk), (Nk, Hk), (Nv, Hv)))
+    _gdp_expand_qkv(raw, q, k, v, Nk, Nv, Hk, Hv, P)
+    assert torch.equal(torch.cat((q.flatten(2), k.flatten(2), v.flatten(2)), dim = -1), out)
+
+    H, rows = 2, 2
+    b = torch.randn((1, rows, H * P))
+    a = torch.randn((1, rows, H))
+    dt_bias, a_log = torch.randn(H), torch.randn(H)
+    beta = torch.empty((1, rows * P, H), dtype = torch.bfloat16)
+    g = torch.empty((1, rows * P, H), dtype = torch.float)
+    _gdp_ba_gate_op(b, a, dt_bias, a_log, beta, g, P, 2.0, False, 0.0)
+    for idx in range(rows * P * H):
+        h, rp = idx % H, idx // H
+        p, r = rp % P, rp // P
+        assert beta.flatten()[idx] == _trunc_bf16(torch.sigmoid(b[0, r, h * P + p]) * 2.0)
+        want = -torch.nn.functional.softplus(a[0, r, h] + dt_bias[h]) * torch.exp(a_log[h]) if p == 0 else 0.0
+        assert torch.isclose(g.flatten()[idx], torch.as_tensor(want, dtype = torch.float))

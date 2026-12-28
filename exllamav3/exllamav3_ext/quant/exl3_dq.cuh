@@ -320,6 +320,70 @@ __device__ __forceinline__ void dq8_half(const uint32_t* ptr, int t_offset, Frag
 }
 
 
+// 5 bpw (40 uint32/tile): 8 consecutive 16-bit windows span 51 bits across 3 consecutive words,
+// with right-alignment shift in {0, 8, 16, 24}. Replaces 2x dq4 (4 loads + 6x 64-bit fshift).
+template <int cb>
+__device__ __forceinline__ void dq8_5bits(const uint32_t* ptr, int t_offset, FragB& frag0, FragB& frag1)
+{
+    const int lane = t_offset >> 3;
+    const int idx2 = ((40 * lane + 1319) >> 5) - 40;
+    const int idx1 = idx2 - 1;
+    const int idx0 = idx1 ? idx1 - 1 : 39;
+    const uint32_t u0 = ptr[idx0];
+    const uint32_t u1 = ptr[idx1];
+    const uint32_t u2 = ptr[idx2];
+    const int sh = (24 - (lane << 3)) & 31;
+    const uint32_t lo  = __funnelshift_r(u2, u1, sh);
+    const uint32_t mid = __funnelshift_r(u1, u0, sh);
+    uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+    FSHF_IMM(m0, lo, mid, 20);
+    w7 = lo & 0xffffu;
+    BFE16_IMM(w6, lo, 5);
+    BFE16_IMM(w5, lo, 10);
+    BFE16_IMM(w4, lo, 15);
+    w3 = m0 & 0xffffu;
+    BFE16_IMM(w2, m0, 5);
+    BFE16_IMM(w1, m0, 10);
+    BFE16_IMM(w0, m0, 15);
+    frag0[0] = decode_3inst_2<cb>(w0, w1);
+    frag0[1] = decode_3inst_2<cb>(w2, w3);
+    frag1[0] = decode_3inst_2<cb>(w4, w5);
+    frag1[1] = decode_3inst_2<cb>(w6, w7);
+}
+
+
+// 6 bpw (48 uint32/tile): 8 consecutive 16-bit windows span 58 bits across 3 consecutive words,
+// with right-alignment shift in {0, 16}. Replaces 2x dq4 (4 loads + 6x 64-bit fshift).
+template <int cb>
+__device__ __forceinline__ void dq8_6bits(const uint32_t* ptr, int t_offset, FragB& frag0, FragB& frag1)
+{
+    const int lane = t_offset >> 3;
+    const int idx2 = ((48 * lane + 1583) >> 5) - 48;
+    const int idx1 = idx2 - 1;
+    const int idx0 = idx1 ? idx1 - 1 : 47;
+    const uint32_t u0 = ptr[idx0];
+    const uint32_t u1 = ptr[idx1];
+    const uint32_t u2 = ptr[idx2];
+    const int sh = (lane & 1) ? 0 : 16;
+    const uint32_t lo  = __funnelshift_r(u2, u1, sh);
+    const uint32_t mid = __funnelshift_r(u1, u0, sh);
+    uint32_t m0, w0, w1, w2, w3, w4, w5, w6, w7;
+    FSHF_IMM(m0, lo, mid, 18);
+    w7 = lo & 0xffffu;
+    BFE16_IMM(w6, lo, 6);
+    BFE16_IMM(w5, lo, 12);
+    w4 = m0 & 0xffffu;
+    BFE16_IMM(w3, m0, 6);
+    BFE16_IMM(w2, m0, 12);
+    BFE16_IMM(w1, mid, 4);
+    BFE16_IMM(w0, mid, 10);
+    frag0[0] = decode_3inst_2<cb>(w0, w1);
+    frag0[1] = decode_3inst_2<cb>(w2, w3);
+    frag1[0] = decode_3inst_2<cb>(w4, w5);
+    frag1[1] = decode_3inst_2<cb>(w6, w7);
+}
+
+
 // 7 bpw (56 uint32/tile): 8 consecutive 16-bit windows span 65 bits, always contained in 3 consecutive
 // words with right-alignment shift in {0, 8, 16, 24}. Replaces 4x dq2x2 (8 modulos + 8 smem loads).
 template <int cb>
@@ -406,13 +470,11 @@ __device__ __forceinline__ void dq_dispatch(const uint32_t* ptr, int idx, FragB&
     }
     else if constexpr (bits == 5)
     {
-        dq4<bits, cb>(ptr, idx, frag0);
-        dq4<bits, cb>(ptr, idx + 4, frag1);
+        dq8_5bits<cb>(ptr, idx, frag0, frag1);
     }
     else if constexpr (bits == 6)
     {
-        dq4<bits, cb>(ptr, idx, frag0);
-        dq4<bits, cb>(ptr, idx + 4, frag1);
+        dq8_6bits<cb>(ptr, idx, frag0, frag1);
     }
     else if constexpr (bits == 7)
     {
@@ -444,13 +506,22 @@ struct DqLaneMeta
             constexpr int gspan = 18 + 3 * bits;
             const int e7 = ((t_offset >> 1) + 4) * bits2 + 128 * bits2;
             const int e3 = e7 - 2 * bits2;
-            uint32_t lo7 = (uint32_t) dq_wrap_idx<words>((e7 - gspan) >> 5);
             uint32_t hi7 = (uint32_t) dq_wrap_idx<words>((e7 - 1) >> 5);
             uint32_t s7  = (uint32_t) ((-e7) & 31);
-            uint32_t lo3 = (uint32_t) dq_wrap_idx<words>((e3 - gspan) >> 5);
-            uint32_t hi3 = (uint32_t) dq_wrap_idx<words>((e3 - 1) >> 5);
-            uint32_t s3  = (uint32_t) ((-e3) & 31);
-            p0 = lo7 | (hi7 << 5) | (s7 << 10) | (lo3 << 15) | (hi3 << 20) | (s3 << 25);
+            if constexpr (bits <= 2)
+            {
+                // 1.5 and 2.5 bpw: all 8 weights span <= 34 bits and always fit in 2 consecutive words
+                uint32_t lo7 = hi7 ? hi7 - 1u : (uint32_t) (words - 1);
+                p0 = lo7 | (hi7 << 5) | (s7 << 10);
+            }
+            else
+            {
+                uint32_t lo7 = (uint32_t) dq_wrap_idx<words>((e7 - gspan) >> 5);
+                uint32_t lo3 = (uint32_t) dq_wrap_idx<words>((e3 - gspan) >> 5);
+                uint32_t hi3 = (uint32_t) dq_wrap_idx<words>((e3 - 1) >> 5);
+                uint32_t s3  = (uint32_t) ((-e3) & 31);
+                p0 = lo7 | (hi7 << 5) | (s7 << 10) | (lo3 << 15) | (hi3 << 20) | (s3 << 25);
+            }
         }
         else if constexpr (bits == 3)
         {
@@ -506,7 +577,40 @@ __device__ __forceinline__ void dq_dispatch_pre
     }
 
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-    if constexpr (half_k)
+    if constexpr (half_k && bits <= 2)
+    {
+        const uint32_t a = ptr[m.p0 & 31u];
+        const uint32_t b = ptr[(m.p0 >> 5) & 31u];
+        const int s0 = (int) ((m.p0 >> 10) & 31u);
+        const uint32_t hi = a >> s0;
+        uint32_t t7 = __funnelshift_r(b, a, s0);
+        uint32_t t3;
+        if constexpr (bits == 1)
+        {
+            FSHF_IMM(t3, t7, hi, 6);
+            w7 = t7 & 0xffffu;
+            BFE16_IMM(w6, t7, 2);
+            BFE16_IMM(w5, t7, 3);
+            BFE16_IMM(w4, t7, 5);
+            w3 = t3 & 0xffffu;
+            BFE16_IMM(w2, t3, 2);
+            BFE16_IMM(w1, t3, 3);
+            BFE16_IMM(w0, t3, 5);
+        }
+        else
+        {
+            FSHF_IMM(t3, t7, hi, 10);
+            w7 = t7 & 0xffffu;
+            BFE16_IMM(w6, t7, 3);
+            BFE16_IMM(w5, t7, 5);
+            BFE16_IMM(w4, t7, 8);
+            w3 = t3 & 0xffffu;
+            BFE16_IMM(w2, t3, 3);
+            BFE16_IMM(w1, t3, 5);
+            BFE16_IMM(w0, t3, 8);
+        }
+    }
+    else if constexpr (half_k)
     {
         const uint32_t lo7 = m.p0 & 31u;
         const uint32_t hi7 = (m.p0 >> 5) & 31u;
@@ -530,16 +634,18 @@ __device__ __forceinline__ void dq_dispatch_pre
         const uint32_t a = ptr[m.p0 & 31u];
         const uint32_t b = ptr[(m.p0 >> 5) & 31u];
         const int s0 = (int) ((m.p0 >> 10) & 31u);
+        const uint32_t hi = a >> s0;
         uint32_t t7 = __funnelshift_r(b, a, s0);
+        uint32_t t3;
+        FSHF_IMM(t3, t7, hi, 12);
         w7 = t7 & 0xffffu;
-        w6 = (t7 >> 3) & 0xffffu;
-        w5 = (t7 >> 6) & 0xffffu;
-        w4 = (t7 >> 9) & 0xffffu;
-        uint32_t t3 = fshift(b, a, s0 + 12);
+        BFE16_IMM(w6, t7, 3);
+        BFE16_IMM(w5, t7, 6);
+        BFE16_IMM(w4, t7, 9);
         w3 = t3 & 0xffffu;
-        w2 = (t3 >> 3) & 0xffffu;
-        w1 = (t3 >> 6) & 0xffffu;
-        w0 = (t3 >> 9) & 0xffffu;
+        BFE16_IMM(w2, t3, 3);
+        BFE16_IMM(w1, t3, 6);
+        BFE16_IMM(w0, t3, 9);
     }
     else if constexpr (bits == 5)
     {
@@ -616,7 +722,32 @@ __device__ __forceinline__ void dq_extract_w8_pre
     uint32_t& w4, uint32_t& w5, uint32_t& w6, uint32_t& w7
 )
 {
-    if constexpr (half_k)
+    if constexpr (half_k && bits <= 2)
+    {
+        const uint32_t a = ptr[m.p0 & 31u];
+        const uint32_t b = ptr[(m.p0 >> 5) & 31u];
+        const int s0 = (int) ((m.p0 >> 10) & 31u);
+        const uint32_t hi = a >> s0;
+        uint32_t t7 = __funnelshift_r(b, a, s0);
+        uint32_t t3;
+        if constexpr (bits == 1)
+        {
+            FSHF_IMM(t3, t7, hi, 6);
+            w7 = t7 & 0xffffu;
+            BFE16_IMM(w6, t7, 2); BFE16_IMM(w5, t7, 3); BFE16_IMM(w4, t7, 5);
+            w3 = t3 & 0xffffu;
+            BFE16_IMM(w2, t3, 2); BFE16_IMM(w1, t3, 3); BFE16_IMM(w0, t3, 5);
+        }
+        else
+        {
+            FSHF_IMM(t3, t7, hi, 10);
+            w7 = t7 & 0xffffu;
+            BFE16_IMM(w6, t7, 3); BFE16_IMM(w5, t7, 5); BFE16_IMM(w4, t7, 8);
+            w3 = t3 & 0xffffu;
+            BFE16_IMM(w2, t3, 3); BFE16_IMM(w1, t3, 5); BFE16_IMM(w0, t3, 8);
+        }
+    }
+    else if constexpr (half_k)
     {
         const uint32_t lo7 = m.p0 & 31u;
         const uint32_t hi7 = (m.p0 >> 5) & 31u;
@@ -664,16 +795,14 @@ __device__ __forceinline__ void dq_extract_w8_pre
         const uint32_t a = ptr[m.p0 & 31u];
         const uint32_t b = ptr[(m.p0 >> 5) & 31u];
         const int s0 = (int) ((m.p0 >> 10) & 31u);
+        const uint32_t hi = a >> s0;
         uint32_t t7 = __funnelshift_r(b, a, s0);
+        uint32_t t3;
+        FSHF_IMM(t3, t7, hi, 12);
         w7 = t7 & 0xffffu;
-        w6 = (t7 >> 3) & 0xffffu;
-        w5 = (t7 >> 6) & 0xffffu;
-        w4 = (t7 >> 9) & 0xffffu;
-        uint32_t t3 = fshift(b, a, s0 + 12);
+        BFE16_IMM(w6, t7, 3); BFE16_IMM(w5, t7, 6); BFE16_IMM(w4, t7, 9);
         w3 = t3 & 0xffffu;
-        w2 = (t3 >> 3) & 0xffffu;
-        w1 = (t3 >> 6) & 0xffffu;
-        w0 = (t3 >> 9) & 0xffffu;
+        BFE16_IMM(w2, t3, 3); BFE16_IMM(w1, t3, 6); BFE16_IMM(w0, t3, 9);
     }
     else if constexpr (bits == 4)
     {

@@ -8,6 +8,7 @@ import numpy as np
 from .pagetable import Sequence, cache_salt_hash, tensor_hash_checksum, content_hash_checksum, random_hash, \
     is_content_hash, prev_ids
 from .filter import Filter
+import math
 import random
 import time
 from ..ext import exllamav3_ext as ext
@@ -95,7 +96,8 @@ class Job:
             In the event that the job is too large to fit in the cache at any given moment but there are
             smaller jobs pending that would fit, those smaller jobs are started instead. This number
             specifies the maximum number of times a job can be skipped over in favor of a smaller job before it
-            stalls the queue. After this, the job is guaranteed to be the next job started.
+            stalls the queue. After this, the job is guaranteed to be the next job started. None allows
+            unlimited skips.
 
         :param sampler:
             Sampler
@@ -261,7 +263,7 @@ class Job:
                 else:
                     raise ValueError("Unsupported type in stop_conditions")
             self.stop_strings_utf32_buffer, self.stop_strings_utf32_offsets = \
-                _strings_to_utf32(tuple(list(self.stop_strings)))
+                _strings_to_utf32(tuple(sorted(self.stop_strings)))
         else:
             self.stop_strings_utf32_buffer = rq_state.get("stop_strings_utf32_buffer")
             self.stop_strings_utf32_offsets = rq_state.get("stop_strings_utf32_offsets")
@@ -1272,9 +1274,14 @@ class Job:
             results_.append(r)
             return emit_eos, next_token, requeue_now
 
+        # End on stop tokens before buffering the stop token itself, so any held prefix
+        # (banned-string, stop-string, or incomplete UTF-8) flushes without emitting the stop token
+        if next_token_i in self.stop_tokens:
+            return emit(results, emit_eos = True, emit_held = True, eos_reason = "stop_token", stop_token = next_token_i)
+
         # Decode and buffer output
         id_to_piece = self.generator.tokenizer.get_id_to_piece_list(self.decode_special_tokens)
-        new_text = id_to_piece[next_token.item()]
+        new_text = id_to_piece[next_token_i]
 
         if self.new_tokens == 0:
             unhealed = id_to_piece[self.prefix_token[0].item()]
@@ -1292,20 +1299,7 @@ class Job:
             # (a head's output can be wider than the generator's padded vocabulary)
             self.held_logits.append(logits[:1, :, :self.generator.padded_vocab_size])
 
-        token = next_token.item()
-
-        # End on stop tokens
-        if token in self.stop_tokens:
-            return emit(results, emit_eos = True, eos_reason = "stop_token", stop_token = token)
-
-        # Stop if we reach max_new_tokens. Exact: a limit reached inside a speculative window is fine, the
-        # generator rejects the window's remaining draft positions when a job ends mid-window (eos path)
-        if self.new_tokens >= self.max_new_tokens:
-            return emit(results, emit_eos = True, emit_held = True, eos_reason = "max_new_tokens")
-
-        # End on filter completed
-        if filter_eos_condition:
-            return emit(results, emit_eos = True, emit_held = True, eos_reason = "end_filter")
+        ending = self.new_tokens >= self.max_new_tokens or filter_eos_condition
 
         # Hold text while it contains an incomplete character
         if "�" in self.held_text:
@@ -1313,12 +1307,12 @@ class Job:
                 self.held_tokens.torch(),
                 decode_special_tokens = self.decode_special_tokens
             )[0]
-            if test_decode.endswith("�") and len(test_decode) <= self.stop_string_max_length + 20:
+            if not ending and test_decode.endswith("�") and len(test_decode) <= self.stop_string_max_length + 20:
                 # The trailing character may still be completed by upcoming tokens; keep holding, but not
                 # forever, in case a broken generation never completes the character
                 return emit(results)
-            # Tail is complete: adopt the full decode as the held text. Any remaining replacement characters
-            # are interior, representing invalid bytes that no later token can repair
+            # Tail is complete (or no more tokens are coming): adopt the full decode as the held text. Any
+            # remaining replacement characters are interior or at EOS and cannot be repaired later
             self.held_text = test_decode
 
         # Hold text as long as it contains part of a banned string
@@ -1432,6 +1426,9 @@ class Job:
             # draft verification window must be abandoned.
             self.mtp_last_hidden = None
             self.mtp_last_aux = []
+            # Fork (mtp_batched_update): a fold made before the rewind is a draft from the abandoned context, and
+            # _mtp_take_folds, which drops folds, does not run while a peer has no carry
+            self.mtp_fold = None
             self.checkpoint_rewound = True
             # Every deferred page held rewound tokens and was truncated above
             self.checkpoint["deferred_pages"].clear()
@@ -1452,7 +1449,7 @@ class Job:
                 self.checkpoint[k].clear()
             return off_tokens, off_text
 
-        if requeue_now:
+        if requeue_now and not ending:
             unset_checkpoint()
 
         # Banned-string matching is suspended for forced tokens (and while more remain queued), so a
@@ -1471,13 +1468,14 @@ class Job:
             if match >= 0:
                 set_checkpoint()
                 offending_tokens, offending_text = rewind_checkpoint()
+                requeue_now = self.requeue_due()
                 return emit(
                     results,
                     emit_held = True,
                     suppressed_text = offending_text,
                     suppressed_tokens = offending_tokens
                 )
-            elif match == -2:
+            elif match == -2 and not ending:
                 set_checkpoint()
                 return emit(results)
             else:
@@ -1504,8 +1502,17 @@ class Job:
                             rem_held_text = held
                         )
                 assert False, "Detected stop string but couldn't identify it (logic error)"
-            if match == -2:
+            if match == -2 and not ending:
                 return emit(results)
+
+        # Stop if we reach max_new_tokens. Exact: a limit reached inside a speculative window is fine, the
+        # generator rejects the window's remaining draft positions when a job ends mid-window (eos path)
+        if self.new_tokens >= self.max_new_tokens:
+            return emit(results, emit_eos = True, emit_held = True, eos_reason = "max_new_tokens")
+
+        # End on filter completed
+        if filter_eos_condition:
+            return emit(results, emit_eos = True, emit_held = True, eos_reason = "end_filter")
 
         # Stop if loop is detected
         if self.loop_detector:
@@ -1568,6 +1575,7 @@ class Job:
             input_ids = new_input,
             max_new_tokens = self.max_new_tokens - last_completed_tokens,
             min_new_tokens = max(self.min_new_tokens - last_completed_tokens, 0),
+            max_skips = self.max_skips,
             sampler = self.sampler,
             decode_special_tokens = self.decode_special_tokens,
             return_top_tokens = self.return_top_tokens,
@@ -1884,12 +1892,15 @@ class Job:
                 if self.generator.mtp_draft and prefill_end == len(seq.sequence_ids) - 1:
                     best_match = min(best_match, prefill_ids.shape[-1] - 1)
 
+                if best_match_page:
+                    caches = [c for c in (self.generator.cache, self.generator.draft_cache) if c is not None]
+                    best_match -= best_match % math.lcm(*(c.copy_align() for c in caches))
+
                 if best_match_page and best_match > 1:
                     # The page may be another job's, with its chunk still in flight
                     self.pipeline_flush()
                     page = seq.allocated_pages[p0]
-                    for c in [self.generator.cache] if not self.generator.draft_model else \
-                            [self.generator.cache, self.generator.draft_cache]:
+                    for c in caches:
                         c.copy_page(
                             c,
                             best_match_page.page_index,
@@ -1975,7 +1986,7 @@ class Job:
                 # spans of at most 280 tokens.)
                 # The mask covers only the prompt: a rewind replay chunk past it (generated tokens
                 # are never multimodal) must not index beyond the mask
-                if atomic_mm_prefill:
+                if atomic_mm_prefill and seq.multimodal_mask is not None:
                     ext_prefill_end = prefill_end
                     while (
                         ext_prefill_end < len(seq.sequence_ids) - 1 and
@@ -1992,7 +2003,7 @@ class Job:
                 # span rather than just the in-chunk suffix
                 mm_span_prefix = 0
                 # The mask covers only the prompt; generated tokens are never multimodal
-                if self.embeddings and prefill_start <= len(seq.multimodal_mask):
+                if self.embeddings and seq.multimodal_mask is not None and prefill_start <= len(seq.multimodal_mask):
                     pp = prefill_start
                     while pp > 0 and seq.multimodal_mask[pp - 1]:
                         mm_span_prefix += 1
@@ -2184,6 +2195,8 @@ class Job:
         prefill_ids may run past prefill_end (atomic multimodal prefill), in which case the draft side's recurrent
         state is brought back to prefill_end afterwards, as prefill does for the target side.
         """
+        if self.generator.solospec_draft:
+            return
         if self.generator.dflash_draft:
             self.generator.draft_model.update_kv_from_target(
                 target_hidden = params.get("export_states"),
@@ -2197,6 +2210,10 @@ class Job:
             )
         elif self.generator.draft_model:
             if self.generator.mtp_draft:
+                # After the first decode this is a recurrent target replay. A private MTP cache
+                # isn't recurrent: its prefix is intact, including the input to retry.
+                if self.time_first_token is not None and not self.generator.draft_model.caps.get("draft_uses_target_cache"):
+                    return
                 target_hidden = params.get("export_states")[-1]
                 self.mtp_last_aux = [s[:, -1:].clone() for s in params["export_states"][:-1]]
                 carry_hidden = seq.mtp_carry_hidden

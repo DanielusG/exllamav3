@@ -105,6 +105,8 @@ def _load_stubbed():
     # expert worker's hot polling and promote tick; the cursor's flush of a deferred hyperconnection update
     stub("model.prefill_pipeline", PrefillPipeline = types.SimpleNamespace(plan = lambda *a, **k: None))
     stub("model.moe_cpu_host", set_moe_cpu_hot = lambda *a, **k: None)
+    # (1.7.5, 603c31c4: the generator syncs a thread's torch thread count to the host-affinity cap)
+    stub("model.moe_cpu_affinity", sync_host_torch_threads = lambda: None)
     stub("modules.block_sparse_mlp_cpu", promote_tick = lambda *a, **k: None)
     stub("modules.hyperconnections", hc_flush = lambda params: params.pop("hc_pending", None))
     real("model.forward_cursor")
@@ -191,6 +193,10 @@ class KV:
     def copy_page(self, target, from_page, to_page, num_tokens):
         for s in range(num_tokens):
             target.kv[(to_page, s)] = self.kv.get((from_page, s))
+
+    def copy_align(self) -> int:
+        # (1.7.5, f2330e80: a partial page copy ends on every cache's alignment; plain K/V copy any length)
+        return 1
 
 
 class Module:
@@ -291,6 +297,7 @@ def make_generator(n_pages = 3, max_chunk_size = 2048):
     g.draft_recurrent = False
     g.mtp_draft = True
     g.dflash_draft = False
+    g.solospec_draft = False        # (1.7.5: upstream's SoloSpec drafter)
     g.num_draft_tokens = 1
     g.max_draft_tokens = 1
     g.ngram_match_min = 0

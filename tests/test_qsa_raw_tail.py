@@ -140,6 +140,7 @@ def _load(pkg: str):
     stub("modules.module", Module = type("Module", (), {"__init__": lambda self, *a, **k: None}))
     stub("modules.linear", Linear = _Any)
     stub("modules.rmsnorm", RMSNorm = _Any)
+    stub("modules.layernorm", LayerNorm = _Any)     # (1.7.5: the DSA indexer's norms, modules/qsa_indexer.py)
     stub("modules.attention_fn.triton_paged", combine_subtiles = None, _qc_load_kt = None, _qc_load_v = None,
          _rot_h32 = None, _get_h32 = None, _get_dummy_f32 = None, _paged_attn_decode_split_kernel = None,
          _paged_attn_decode_combine_kernel_pq = None,

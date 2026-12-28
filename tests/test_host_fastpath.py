@@ -39,6 +39,22 @@ import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
+
+def key_str(k):
+    """A workspace cache key (util/tensor.py: since 1.7.6 upstream's (device, shape, dtype, tag) tuple, the lane
+    appended when it is not 0) as the string the fork keyed workspaces by before 1.7.6 (get_scratch's kept
+    backings have the shape None)"""
+    if isinstance(k, str):
+        return k
+    device, shape, dtype, tag = k[:4]
+    s = f"{device}/{shape}/{dtype}/{tag}"
+    return s + f"/lane{k[4]}" if len(k) > 4 else s
+
+
+def cache_key(gtc, s):
+    """The key of the cache's entry whose key_str is s"""
+    return next(k for k in gtc.cache if key_str(k) == s)
+
 pytestmark = pytest.mark.nogpu
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -203,7 +219,6 @@ class Recorder:
         self.events = {}             # thread name -> [event]
         self.anon = {}               # thread name -> {storage data_ptr: ordinal}
         self._anon_count = {}
-        self.quiet = threading.local()   # set while an operation is left out of the record
 
     def mode(self):
         return _RecordingMode(self)
@@ -217,7 +232,7 @@ class Recorder:
         base = t.untyped_storage().data_ptr()
         for key, (_, v) in list(self.world.tensor.g_tensor_cache.cache.items()):
             if v.untyped_storage().data_ptr() == base:
-                return "ws:" + key
+                return "ws:" + key_str(key)
         name = self.named.get(base)
         if name is not None:
             return name
@@ -293,48 +308,21 @@ class _RecordingMode(TorchDispatchMode):
     def __torch_dispatch__(self, func, types, args = (), kwargs = None):
         kwargs = kwargs or {}
         out = func(*args, **kwargs)
-        if not func.is_view and not getattr(self.rec.quiet, "on", False):
+        if not func.is_view:
             self.rec.op(func, args, kwargs, out)
         return out
 
 
 GR_MIX_ARGS = 9                  # gr_mix's arguments before 1.6.9's y_prev and post_prev
-FOLD_POST = "gr_mix_post_b"      # the plain mix's second post buffer (1.6.9)
-
-
-def _fold_buffer_quiet(world, rec):
-    """1.6.9's plain mix takes a second post workspace, for a mix that folds the previous site's
-    deferred apply (decode, R <= DECODE_FOLD_MAX_R) while that apply still reads the first; the fast
-    path hands every such mix to the plain one, so it makes the entry later or never. Its allocation
-    is left out of the record (it takes no name: the buffers made after it are named alike in both
-    worlds); its uses are recorded under its key, as any workspace's."""
-    cache = world.tensor.g_tensor_cache
-    plain = cache.get_bucketed
-
-    def get_bucketed(device, numel, dtype, x = ""):
-        if x != FOLD_POST:
-            return plain(device, numel, dtype, x)
-        rec.quiet.on = True
-        try:
-            return plain(device, numel, dtype, x)
-        finally:
-            rec.quiet.on = False
-
-    cache.get_bucketed = get_bucketed
-    return lambda: cache.__dict__.pop("get_bucketed", None)
-
-
 def record(world, scenario):
     """Run scenario(world, rec) under the world's recorder; the events per thread."""
     rec = Recorder(world)
     world.ext.recorder = rec
     world.rec = rec
-    undo = _fold_buffer_quiet(world, rec)
     try:
         with rec.mode():
             scenario(world, rec)
     finally:
-        undo()
         world.ext.recorder = None
         world.rec = None
     return rec.events
@@ -730,13 +718,15 @@ def test_routing_buffers_are_the_plain_ones():
     gtc.drop_all()
     c = ON.routing._routing_buffers(cfg, 3, torch.device("cpu"))
     assert c[0] is not a[0]
-    assert gtc.cache["cpu/(256,)/torch.float16/moe_route_logits"][1].data_ptr() == c[0].data_ptr()
+    # (1.7.6: upstream's routing buffers are one kept entry of ROUTING_CACHE_ROWS rows, sliced)
+    rows_e = (ON.routing.ROUTING_CACHE_ROWS, cfg.num_experts)
+    key = cache_key(gtc, f"cpu/{rows_e}/torch.float16/moe_route_logits")
+    assert gtc.cache[key][1].data_ptr() == c[0].data_ptr()
     c = ON.routing._routing_buffers(cfg, 3, torch.device("cpu"))
     assert ON.routing._routing_buffers(cfg, 3, torch.device("cpu"))[0] is c[0]
     # the end state of two threads making the same entry at once (the cache holds the second)
-    key = "cpu/(256,)/torch.float16/moe_route_logits"
     del gtc.cache[key]
-    gtc.get_bucketed("cpu", 192, torch.half, "moe_route_logits")
+    gtc.get("cpu", rows_e, torch.half, "moe_route_logits")
     d = ON.routing._routing_buffers(cfg, 3, torch.device("cpu"))
     assert d[0].data_ptr() == gtc.cache[key][1].data_ptr() != c[0].data_ptr()
 
@@ -775,7 +765,7 @@ def _bucketed_calls(world, calls):
         name = backings.setdefault(base, len(backings))
         # (an empty slice has no address of its own)
         out.append((name, t.data_ptr() - base if t.numel() else None, tuple(t.shape), tuple(t.stride()), t.dtype))
-    entries = sorted((k, refc, tuple(v.shape), v.dtype) for k, (refc, v) in gtc.cache.items())
+    entries = sorted((key_str(k), refc, tuple(v.shape), str(v.dtype)) for k, (refc, v) in gtc.cache.items())
     return out, entries
 
 
@@ -801,8 +791,8 @@ def test_get_bucketed_after_drop_all_makes_the_entry_again():
     gtc.drop_all()
     assert gtc.fast_gen == g + 1 and not gtc.cache and not gtc.fast_views
     b = gtc.get_bucketed("cpu", 100, torch.float, "x")
-    assert gtc.fast_gen == g + 2 and list(gtc.cache) == ["cpu/(128,)/torch.float32/x"]
-    assert gtc.cache["cpu/(128,)/torch.float32/x"][1].data_ptr() == b.data_ptr()
+    assert gtc.fast_gen == g + 2 and [key_str(k) for k in gtc.cache] == ["cpu/(128,)/torch.float32/x"]
+    assert gtc.cache[cache_key(gtc, "cpu/(128,)/torch.float32/x")][1].data_ptr() == b.data_ptr()
 
 
 def test_the_kept_views_follow_the_cache():
@@ -820,7 +810,8 @@ def test_the_kept_views_follow_the_cache():
     assert site.mix(x, {})[0] is p3
     gtc.drop_all()
     p4, _, y4 = site.mix(x, {})
-    key = "cpu/(512,)/torch.float16/gr_mix_mixed"
+    # (since 1.7.6, #792: a fixed FUSED_MAX_R-row entry, sliced)
+    key = cache_key(gtc, f"cpu/{(site.FUSED_MAX_R, D)}/torch.float16/gr_mix_mixed")
     assert gtc.cache[key][1].data_ptr() == y4.data_ptr()            # the new backing
     # unload forgets the kept table view
     site._proj_rows()
@@ -867,19 +858,20 @@ def test_an_entry_made_again_by_another_thread():
     site.apply_(x, y.float(), p, None, nofold())
     xw_old = gtc.fast_views[xw_key][1]
     for tag, n in (("gr_mix_mixed", 3 * D), ("gr_mix_post", 3 * H), ("gr_apply_xw", 3 * H * D)):
-        key = [k for k in gtc.cache if k.endswith("/" + tag)][0]
+        key = [k for k in gtc.cache if key_str(k).endswith("/" + tag)][0]
         old = gtc.cache[key][1]
         del gtc.cache[key]
-        gtc.get_bucketed("cpu", n, torch.float if tag != "gr_mix_mixed" else torch.half, tag)
+        # (another thread makes the entry again: the same key, since 1.7.6 a fixed-capacity shape, key[1])
+        gtc.get("cpu", key[1], torch.float if tag != "gr_mix_mixed" else torch.half, tag)
         assert gtc.cache[key][1] is not old
     p2, _, y2 = site.mix(x, {})
-    assert y2.data_ptr() == gtc.cache[[k for k in gtc.cache if k.endswith("/gr_mix_mixed")][0]][1].data_ptr()
-    assert p2.data_ptr() == gtc.cache[[k for k in gtc.cache if k.endswith("/gr_mix_post")][0]][1].data_ptr()
+    assert y2.data_ptr() == gtc.cache[[k for k in gtc.cache if key_str(k).endswith("/gr_mix_mixed")][0]][1].data_ptr()
+    assert p2.data_ptr() == gtc.cache[[k for k in gtc.cache if key_str(k).endswith("/gr_mix_post")][0]][1].data_ptr()
     params = nofold()
     site.apply_(x, y2.float(), p2, None, params)
     xw_new = params["gr_weighted"][2]
     assert xw_new is not xw_old
-    assert xw_new.data_ptr() == gtc.cache[[k for k in gtc.cache if k.endswith("/gr_apply_xw")][0]][1].data_ptr()
+    assert xw_new.data_ptr() == gtc.cache[[k for k in gtc.cache if key_str(k).endswith("/gr_apply_xw")][0]][1].data_ptr()
 
 
 
@@ -989,6 +981,7 @@ def test_the_fused_gdn_path_records_the_pass_as_staged_views_does():
     class State:
         def __init__(self, max_history, max_batch_size):
             self.max_history, self.max_batch_size = max_history, max_batch_size
+            self.num_householder = 1        # (1.7.5: Gated DeltaProduct's updates per token; Qwen's GDN 1)
             rows = max_batch_size * (max_history + 1)
             self.spec_conv = torch.zeros((rows, 6))
             self.spec_beta = torch.zeros((rows, 2))

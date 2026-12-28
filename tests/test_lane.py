@@ -111,10 +111,10 @@ def test_each_lane_has_its_own_workspaces():
     a = cache.get("cpu", (4, 8), torch.float, "scratch")
     assert cache.get("cpu", (4, 8), torch.float, "scratch") is a
     key = cache.make_key("cpu", (4, 8), torch.float, "scratch")
-    assert key == "cpu/(4, 8)/torch.float32/scratch"            # lane 0: the key it always had
+    assert key == (torch.device("cpu"), (4, 8), torch.float32, "scratch")     # lane 0: upstream's key (1.7.6)
     b, key_b = on_lane(lambda: (cache.get("cpu", (4, 8), torch.float, "scratch"),
                                 cache.make_key("cpu", (4, 8), torch.float, "scratch")))
-    assert b is not a and key_b == key + "/lane1"
+    assert b is not a and key_b == key + (1,)
     assert on_lane(lambda: cache.get("cpu", (4, 8), torch.float, "scratch")) is b
     # The sized-by-bucket workspaces go through the same key
     c = cache.get_bucketed("cpu", 5, torch.float, "bucket")

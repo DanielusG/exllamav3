@@ -5,6 +5,7 @@ from ..model.config import Config
 from ..util.rope import RopeSettings, RoPE
 from ..util.tensor import get_for_device, to2
 from . import Module, Linear, RMSNorm, LayerNorm
+from .linear import has_runtime_lora, lora_graphed, lora_epoch
 from ..constants import PAGE_SIZE
 from .multilinear import MultiLinear, SlicedMultiLinear
 from ..ext import exllamav3_ext as ext
@@ -12,7 +13,7 @@ from ..util.backend import QKV_SLICE
 from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
 import os
-from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
+from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok, BCKernelTooLarge
 from .short_conv import assign_conv_tails, TailLayerState
 
 # Sliced Q/K/V(/G) projection bundle at decode (one mgemm over equal-width column slices);
@@ -254,8 +255,12 @@ class Attention(Module):
         assert sink_proj is None or key_sinks is None, "Attn: learned and projected sinks are exclusive"
         for m in (k_conv, v_conv, rel_bias, sink_proj):
             self.register_submodule(m)
-        self.conv_tails = assign_conv_tails(conv_tails)
         self.recurrent_layers = []
+        self.tp_recurrent_lookup = {}
+        self.conv_tails = assign_conv_tails(conv_tails, self.tp_recurrent_lookup)
+        if self.conv_tails:
+            self.caps.update({"recurrent_cache": True})
+            self.layer_state_cls = TailLayerState
 
         # Runtime and TP bookkeeping; set before the zero-head early return below (forward(), unload()
         # and the TP import glue touch these on ranks that hold none of this layer's heads)
@@ -266,6 +271,10 @@ class Attention(Module):
         self.tp_reduce = False
         self.dispatch_cache = {}
         self.bc_attn = {}
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_qkvg = self._lora_qg = self._lora_kv = False
+        self._lora_bc = True
 
         self.q_norm_tensor = None
         self.k_norm_tensor = None
@@ -444,9 +453,6 @@ class Attention(Module):
         self.caps.update({
             "kv_cache": True
         })
-        if self.conv_tails:
-            self.caps.update({"recurrent_cache": True})
-            self.layer_state_cls = TailLayerState
 
 
     @override
@@ -462,14 +468,16 @@ class Attention(Module):
 
     def load_local(self, device, **kwargs):
 
+        # Conv tails (may exist on a 0-head TP rank via block-level site convs)
+        for rl in self.recurrent_layers:
+            rl.alloc(device)
+
         if self.num_kv_heads == 0:
             return
 
         # Cache
         for cl in self.cache_layers:
             cl.alloc(device)
-        for rl in self.recurrent_layers:
-            rl.alloc(device)
 
         if self.rope_settings:
             self.rope = RoPE(
@@ -677,10 +685,13 @@ class Attention(Module):
     ) -> torch.Tensor:
 
         if self.num_kv_heads == 0:
+            x = x[0] if isinstance(x, tuple) else x[:, :, 0] if x.dim() == 4 else x
             x = torch.zeros_like(x, dtype = self.out_dtype)
             if self.tp_reduce:
                 self.tp_collect(params["backend"], x, False)
         else:
+            if self._lora_epoch != lora_epoch.value:
+                self._lora_refresh()
             if not isinstance(x, tuple) and x.dim() == 4:
                 # Separate query, key and value inputs, (bsz, seq, 3, hidden): one contiguous tensor each
                 x = tuple(t.contiguous() for t in x.unbind(2))
@@ -699,6 +710,25 @@ class Attention(Module):
         return to2(x, out_dtype, self.out_dtype)
 
 
+    def _lora_refresh(self):
+        # Runtime LoRA routing for this block, recomputed only when an adapter was attached or
+        # detached (lora_epoch): the sliced q/k/v bundle carries no adapter and the pairwise
+        # bundles add the q/g and k/v deltas themselves (project_qkv); the graphed decode path
+        # needs every adapter handed to the C++ linears (lora_graphed syncs them) and none on
+        # kv_proj / sink_proj
+        self._lora_epoch = lora_epoch.value
+        self._lora_qkvg = has_runtime_lora(self.q_proj, self.k_proj, self.v_proj, self.g_proj)
+        self._lora_qg = has_runtime_lora(self.q_proj, self.g_proj)
+        self._lora_kv = has_runtime_lora(self.k_proj, self.v_proj)
+        self._lora_bc = (
+            lora_graphed(
+                self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.g_proj,
+                getattr(self.qsa_indexer, "index_qk_proj", None),
+                getattr(self.rel_bias, "proj", None),
+            ) and
+            not has_runtime_lora(getattr(self, "kv_proj", None), self.sink_proj)
+        )
+
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:
         if isinstance(x, tuple):
             # Separate query, key and value inputs: plain projections, the bundles share one input
@@ -713,7 +743,15 @@ class Attention(Module):
         bsz, q_len, dim = x.shape
         x_in = (x, x)
 
-        if self.multi_qkv is not None and bsz * q_len <= 32:
+        use_lora = params.get("use_lora", True)
+
+        # The fused mgemm paths bypass Linear.forward, which applies a runtime LoRA.
+        # The sliced Q/K/V(/G) bundle carries no LoRA epilogue, so while an adapter is
+        # active decode falls through to the pairwise bundles below, which add the delta
+        # onto their output directly.
+        if (
+            self.multi_qkv is not None and bsz * q_len <= 32 and not (use_lora and self._lora_qkvg)
+        ):
             q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
             return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
@@ -764,6 +802,12 @@ class Attention(Module):
                 1, None, None)
             q = qg[0].view(bsz, q_len, self.num_q_heads * self.head_dim)
             g = qg[1].view(bsz, q_len, self.num_q_heads * self.head_dim)
+            if use_lora and self._lora_qg:
+                xf = x.view(bsz * q_len, -1)
+                if xf.shape[-1] != dim:
+                    xf = xf[:, :dim].contiguous()
+                self.q_proj.apply_lora(xf, q.view(bsz * q_len, -1))
+                self.g_proj.apply_lora(xf, g.view(bsz * q_len, -1))
 
         if self.multi_kv is None or bsz * q_len > 32:
             k = self.k_proj.forward(x, params)
@@ -798,6 +842,12 @@ class Attention(Module):
                 1, None, None)
             k = kv[0].view(bsz, q_len, self.num_kv_heads * self.head_dim)
             v = kv[1].view(bsz, q_len, self.num_kv_heads * self.head_dim)
+            if use_lora and self._lora_kv:
+                xf = x.view(bsz * q_len, -1)
+                if xf.shape[-1] != dim:
+                    xf = xf[:, :dim].contiguous()
+                self.k_proj.apply_lora(xf, k.view(bsz * q_len, -1))
+                self.v_proj.apply_lora(xf, v.view(bsz * q_len, -1))
 
         return self.finish_qkv(q, k, v, g, bsz, q_len, params, x_in)
 
@@ -1082,7 +1132,7 @@ class Attention(Module):
         return bca.step(
             x, cache_seqlens, block_table, position, positions, position_ids, inv_freq,
             causal = params.get("causal", True), host_seqlens = host_seqlens,
-            xk = xk, xv = xv, **extras
+            xk = xk, xv = xv, use_lora = params.get("use_lora", True), **extras
         )
 
 
@@ -1137,7 +1187,14 @@ class Attention(Module):
         if bca is None:
             bca = self.bc_attn[key] = (build_bc_attn(self, layer) or False)
         if bca:
-            bca.autosplit_prepare()
+            try:
+                bca.autosplit_prepare()
+            except BCKernelTooLarge:
+                # A baked tile does not fit this device's shared-memory grant. Decline the
+                # BC path for the module, as build_bc_attn returning None already does, rather
+                # than leaving a half-armed slot: the dispatch path serves the layer, and a
+                # graph missing its indexer kernels would let the key planes go stale
+                self.bc_attn[key] = False
 
 
     def autosplit_extra_measure(self, params):
@@ -1204,7 +1261,7 @@ class Attention(Module):
         # In TP child processes the cache param arrives as an opaque id; resolve it to the local split
         # CacheLayer before anything (like the BC-attn graph path) inspects it
         if self.has_split_cache:
-            cache = self.tp_cache_lookup[cache]
+            cache = self.tp_cache_lookup[cache][params.get("layer_instance") or 0]
         block_table = get_for_device(params, "block_table", self.device)
         cache_seqlens = get_for_device(params, "cache_seqlens", self.device)
         position = params.get("position", 0)
@@ -1234,7 +1291,7 @@ class Attention(Module):
         # into the slot kernels, so non-causal callers like the DFlash draft graph too)
         if (
             _bc_attn_enable and non_causal_spans is None and
-            _bc_slot_ok(bsz, seqlen)
+            _bc_slot_ok(bsz, seqlen) and (self._lora_bc or not params.get("use_lora", True))
         ):
             o = self.bc_attn_step(x, cache, params, block_table, cache_seqlens,
                                   host_seqlens = qsa_seqlens_cpu)
@@ -1461,8 +1518,12 @@ class Attention(Module):
         storage += self.k_proj.storage_size()
         storage += self.v_proj.storage_size() if self.v_proj else 0
         storage += self.o_proj.storage_size()
+        if self.rel_bias is not None:
+            storage += self.rel_bias.proj.storage_size()
         for cl in self.cache_layers:
             storage += cl.storage_size()
+        for rl in self.recurrent_layers:
+            storage += rl.storage_size()
         overhead_d = 0
         overhead_d += self.hidden_size * (self.out_dtype or torch.half).itemsize
         overhead_s = 0
@@ -1561,6 +1622,10 @@ class Attention(Module):
                 "kv_proj",
                 "o_proj",
                 "g_proj",
+                "k_conv",
+                "v_conv",
+                "rel_bias",
+                "sink_proj",
             )},
             # QSA indexer (Qwen3.8): replicated whole on the owning rank
             "qsa_indexer": _export(self.qsa_indexer),
@@ -1569,6 +1634,9 @@ class Attention(Module):
             "device": self.device,
             "cache_layers": [
                 cl.tp_export(plan) for cl in self.cache_layers
+            ],
+            "recurrent_layers": [
+                rl.tp_export(plan) for rl in self.recurrent_layers
             ],
             "n_gqa": self.num_q_heads // self.num_kv_heads,
             # For TP-aware span_heads norm
@@ -1640,6 +1708,11 @@ class Attention(Module):
             assert num_kv_heads == exported["num_kv_heads"], "QSA attention layers run whole on one device"
             qsa_indexer = _import("qsa_indexer")
 
+        k_conv = _import_split("k_conv", (first, last) if num_kv_heads else None)
+        v_conv = _import_split("v_conv", (first, last) if num_kv_heads else None)
+        rel_split = (first * n_gqa, last * n_gqa) if num_kv_heads else None
+        sink_split = (True, first * n_gqa, last * n_gqa) if num_kv_heads else None
+
         module = Attention(
             config = None,
             **exported["kwargs"],
@@ -1656,6 +1729,11 @@ class Attention(Module):
             kv_proj = _import_split("kv_proj", kv_split),
             o_proj = _import_split("o_proj", o_split),
             g_proj = _import_split("g_proj", qh_split),
+            k_conv = k_conv,
+            v_conv = v_conv,
+            rel_bias = _import_split("rel_bias", rel_split),
+            sink_proj = _import_split("sink_proj", sink_split),
+            conv_tails = [k_conv, v_conv, *kwargs.get("conv_tails", ())],
         )
 
         # Attention sinks are one logit per query head; each rank keeps its local head range
@@ -1672,13 +1750,21 @@ class Attention(Module):
                 for cl in exported["cache_layers"]:
                     cli = cl["cls"](None, module, **cl["args"])
                     module.cache_layers.append(cli)
-                    module.tp_cache_lookup[cl["args"]["cache_id"]] = cli
+                    module.tp_cache_lookup.setdefault(cl["args"]["cache_id"], []).append(cli)
+
+        if module.caps.get("recurrent_cache"):
+            for rl in exported.get("recurrent_layers", ()):
+                rli = module.layer_state_cls(module, **rl["args"])
+                module.recurrent_layers.append(rli)
+                module.tp_recurrent_lookup.setdefault(rl["args"]["cache_id"], []).append(rli)
 
         module.device = device
         # This rank's kv heads within the layer's full head range: what the CPU/disk cache tiers need to place
         # the shard of a cache page into the layout-independent (canonical) page image
         module.tp_kv_first = first
         module.tp_kv_total = exported["num_kv_heads"]
+        module.tp_has_k_conv = exported.get("k_conv") is not None
+        module.tp_has_v_conv = exported.get("v_conv") is not None
         if not kwargs.get("skip_reduction"):
             module.tp_reduce = True
             module.tp_owner = module.tp_single_owner(local_context, key)

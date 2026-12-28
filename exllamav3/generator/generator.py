@@ -22,6 +22,7 @@ from .disk_cache import DiskPageCache
 from .draft_confidence import DraftConfidenceCalibrator
 from .draft_window import DraftWindowPolicy, parse_windows, parse_schedule, parse_row_cost, ROW_COST
 from ..model.moe_cpu_host import set_moe_cpu_hot
+from ..model.moe_cpu_affinity import sync_host_torch_threads
 from ..modules.block_sparse_mlp_cpu import promote_tick
 from .job import Job
 from .pagetable import prev_ids
@@ -270,10 +271,10 @@ class Generator:
             drafted position only yields a token if every position before it is accepted too, so
             drafting stops (AR, sequential MTP) or the drafted block is truncated before verification
             (DFlash, block MTP) where the running product of conditional estimates falls below the
-            target. Defaults to 0.25 for block drafters (fixed drafting cost, only marginal target
-            verify cost per kept position) and 0.4 for sequential drafters (one drafter forward per
-            position). Lower values keep longer drafts; higher values truncate more aggressively.
-            Ignored for n-gram drafting.
+            target. Defaults to 0.25 for block and MTP drafters (cheap marginal draft/verify cost per
+            kept position) and 0.4 for standalone sequential draft models (full multi-layer drafter
+            forward per position). Lower values keep longer drafts; higher values truncate more
+            aggressively. Ignored for n-gram drafting.
 
         :param record_draft_stats:
             Append (position, window, accepted) per verification round to job.draft_stats, for analysis.
@@ -778,12 +779,14 @@ class Generator:
         # Models that hash each token with its predecessors (n-gram layers without recurrent state)
         # take the ids before every forward's input from the caller
         self.prev_ids = self.model.caps.get("prev_ids", 0)
+        self.solospec_draft = self.draft_model is not None and self.draft_model.caps.get("solospec_draft", False)
         self.draft_recurrent = bool(draft_model is not None and draft_model.caps.get("recurrent_states"))
         if self.target_recurrent:
-            if self.max_draft_tokens > cache.max_history:
+            req_history = self.max_draft_tokens + (1 if self.solospec_draft else 0)
+            if req_history > cache.max_history:
                 raise ValueError(
                     f"Speculative passes of up to {self.max_draft_tokens} draft tokens need a cache with "
-                    f"max_history >= {self.max_draft_tokens} on a recurrent model (this cache has "
+                    f"max_history >= {req_history} on a recurrent model (this cache has "
                     f"max_history = {cache.max_history})"
                 )
         if self.draft_recurrent and not draft_model.caps.get("dflash_draft") and self.num_draft_tokens > draft_cache.max_history:
@@ -917,8 +920,11 @@ class Generator:
         # Drafting mode
         if draft_model is not None and draft_model.caps.get("attach_target"):
             draft_model.attach_to(model)
+        if self.solospec_draft:
+            draft_model.resolve_mask_token(self.tokenizer)
         self.dflash_draft = self.draft_model is not None and self.draft_model.caps.get("dflash_draft", False)
         self.mtp_draft = self.draft_model is not None and self.draft_model.caps.get("mtp_draft", False)
+        self._mtp_stepped = False
         # Fork (mtp_batched_update, _mtp_fold): the head's update folded with its next draft is written for an MTP
         # head that drafts one token per pass into a cache of its own; not for a block drafter, nor for one that
         # reads the target's cache (its positions, source states and aux inputs are not what the fold passes)
@@ -937,8 +943,11 @@ class Generator:
         self._draft_conf_round = None
         if self.dynamic_draft and self.draft_model is not None:
             if draft_confidence is None:
-                is_block = self.dflash_draft or self.draft_model.caps.get("block_draft", False)
-                draft_confidence = 0.25 if is_block else 0.4
+                low_step_cost = (
+                    self.dflash_draft or self.solospec_draft or self.mtp_draft
+                    or self.draft_model.caps.get("block_draft", False)
+                )
+                draft_confidence = 0.25 if low_step_cost else 0.4
             self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence)
 
         # The MTP draft window chosen per step from a measured cost curve (_dw_begin). The policy
@@ -987,11 +996,16 @@ class Generator:
             own = getattr(self.draft_model, "sparse_head_linear", None)
             lm = own() if own is not None else model.modules[model.logit_layer_idx]
             vocab_size = getattr(model.config, "unpadded_vocab_size", None) or model.config.vocab_size
+            sh_kwargs = {
+                "profile_path": token_stats_path(model.config.directory, vocab_size),
+                "embedding": model.modules[0] if self.mtp_draft else None,
+            }
+            if self.solospec_draft:
+                sh_kwargs["exclude_ids"] = [self.draft_model.mask_token_id]
             self.sparse_head = lm.make_sparse_head(
                 sparse_draft_head,
                 vocab_size,
-                profile_path = token_stats_path(model.config.directory, vocab_size),
-                embedding = model.modules[0] if self.mtp_draft else None,
+                **sh_kwargs,
             )
             self.sparse_head.benchmark()
 
@@ -1177,6 +1191,7 @@ class Generator:
             int: (List of) unique serial number(s) for job(s)
         """
 
+        sync_host_torch_threads()
         if isinstance(job, list):
             serials = []
             for j in job:
@@ -1321,6 +1336,7 @@ class Generator:
             }
         """
 
+        sync_host_torch_threads()
         assert self.cache.initialized, \
             "Cache tensors were never allocated. Construct the Cache BEFORE calling model.load()"
         owner_serial = getattr(self.cache, "owner_serial", None)
@@ -1369,6 +1385,7 @@ class Generator:
         staggered = self._stagger_wanted()
 
         # Generation with draft model, with the draft window trimmed to the row ceiling (draft_max_rows)
+        self._mtp_stepped = False
         draft_window = self.row_limited(self.num_draft_tokens) if self.draft_model else 0
         round_start = None
         if self.sparse_head is not None and draft_window > 0 and not staggered:
@@ -1378,7 +1395,9 @@ class Generator:
             self.iterate_staggered(results)
             draft_tokens = None
         elif self.draft_model and draft_window > 0:
-            if self.dflash_draft:
+            if self.solospec_draft:
+                draft_tokens = self.iterate_draftmodel_solospec_gen(results, draft_window)
+            elif self.dflash_draft:
                 draft_tokens = self.iterate_draftmodel_dflash_gen(results, draft_window)
             elif self.mtp_draft:
                 # The main model's CPU MoE worker stays hot through the draft, the head's until it ends
@@ -1669,6 +1688,9 @@ class Generator:
         """
         if self.sparse_head is not None:
             self.sparse_head.save_profile()
+        if self.disk_page_cache is not None:
+            # Stash releases the disk tier's writer thread parked instead of running them itself
+            self.disk_page_cache.drain_deferred_releases()
         if self.disk_page_cache is not None and self.disk_cache_flush_on_idle and \
                 not self.disk_page_cache.write_disabled:
             # Before pruning: a checkpoint stranded in VRAM/RAM terms may be anchored by pages on disk. One
@@ -2006,6 +2028,16 @@ class Generator:
                     kv_positions = kv_seqlens + torch.tensor(offsets, dtype = kv_seqlens.dtype)
             target_states = [job.recurrent_state.target for job in jobs if job.is_prefill_done()] \
                 if self.target_recurrent else None
+            step_seqlens = None
+        else:
+            # Pre-stage one pinned row per draft step so the host never mutates cache_seqlens in place
+            # while an async HtoD copy from the previous step is still in flight (upstream c412fa4b). Fork: from
+            # the step the loop starts at, past the draft the folded update made (start, _mtp_take_folds, which
+            # moved cache_seqlens to it)
+            n_steps = 1 if block else window
+            step_seqlens = self._staging("draft_step_seqlens", n_steps, batch_size)
+            for i in range(start, n_steps):
+                torch.add(cache_seqlens, i - start, out = step_seqlens[i])
         for idx in range(start, start if stop else (1 if block else window)):
             params = {
                 "target_hidden": temp_hidden,
@@ -2013,7 +2045,7 @@ class Generator:
                 "attn_mode": "flash_attn",
                 "block_table": block_index,
                 "cache": self.cache if target_kv else self.draft_cache,
-                "cache_seqlens": kv_seqlens if target_kv else cache_seqlens,
+                "cache_seqlens": kv_seqlens if target_kv else step_seqlens[idx],
                 "draft_step": idx,   # heads specialized per depth pick their head from this
                 "sparse_head": self._sparse_flag,
             }
@@ -2029,6 +2061,7 @@ class Generator:
                 params["draft_window"] = window
                 params["draft_block_window"] = block_window
             batch_state = self.draft_model.forward(batch_ids, params)
+            self._mtp_stepped = True
             lm_head = self.model.modules[self.model.logit_layer_idx]
             batch_state = lm_head.prepare_for_device(batch_state, params)
             new_ids = self.draft_model.sample_from_state(batch_state, params)
@@ -2048,7 +2081,6 @@ class Generator:
                 # Without a row from the sparse head, the next step looks the token up in the embedding table,
                 # which wants the ids on its own device (a host round trip for a CPU-resident table, as before)
                 batch_ids = new_ids if draft_emb is not None else to_device(new_ids, embed_device)
-            cache_seqlens += 1
             # Drafters that re-project their state for the next step hand it back through params
             temp_hidden = params["next_target_hidden"] if "next_target_hidden" in params else batch_state
             if dw is not None:
@@ -2345,6 +2377,124 @@ class Generator:
 
         self.draft_ids_pinned[:batch_size, :window].copy_(new_ids[:batch_size, :window])
         return self.draft_ids_pinned[:, :window]
+
+
+    def iterate_draftmodel_solospec_gen(self, results: list, window: int):
+        """
+        SoloSpec chain-mode self-speculative diffusion draft pass:
+        Runs the target model with `use_lora=True` and bidirectional full attention (`causal=False`)
+        over a block of width `draft_width` seeded with [anchor, carried soft embeddings, mask...],
+        then immediately discards any mutated target GDN recurrent state before causal verification.
+        """
+        self._draft_conf_round = None
+
+        draft_width = min(self.draft_model.config.block_size, self.num_draft_tokens + 1)
+        if draft_width <= 1:
+            return None
+
+        batch_jobs = []
+        batch_size = 0
+        max_seq_len = 0
+        use_offsets = False
+        for job in self.active_jobs:
+            if not job.is_prefill_done(): continue
+            for seq in job.sequences:
+                # Skip drafting if a job has >1 uncached tokens (e.g. token healing) so iterate_gen settles it first
+                if len(seq.sequence_ids) - seq.kv_position != 1:
+                    return None
+                max_seq_len = max(max_seq_len, seq.kv_position + draft_width)
+                batch_size += 1
+            if job.alt_rope_offset:
+                use_offsets = True
+            batch_jobs.append(job)
+        if batch_size == 0:
+            return None
+
+        # Stage block tables, cache_seqlens, optional RoPE positions, anchor ids, and soft carries
+        max_pages_batch = (max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+        max_pages_batch = (max_pages_batch + 15) // 16 * 16
+        block_index = self._staging("draft_block_index", batch_size, max_pages_batch)
+        block_index.zero_()
+        cache_seqlens = self._staging("draft_cache_seqlens", batch_size)
+        positions = self._staging("draft_positions", batch_size) if use_offsets else None
+
+        anchor_list = []
+        carries = []
+        row = 0
+        for job in batch_jobs:
+            if job.time_first_token is None:
+                cuda_sync_active()
+                job.time_first_token = time.time()
+            for seq in job.sequences:
+                seq_block_index = seq.block_index_tensor[:, :max_pages_batch]
+                block_index[row:row + 1, :seq_block_index.shape[-1]].copy_(seq_block_index)
+                cache_seqlens[row] = seq.kv_position
+                if use_offsets:
+                    positions[row] = seq.kv_position + job.alt_rope_offset
+                anchor_list.append(seq.sequence_ids.torch_slice(seq.kv_position, seq.kv_position + 1))
+                carries.append(seq.solospec_carry)
+                row += 1
+
+        anchor_ids = self.draft_input_ids_pinned[:batch_size, :]
+        anchor_ids.copy_(torch.cat(anchor_list, dim = 0))
+
+        draft_emb = self.draft_model.build_draft_embeddings(
+            self.model, anchor_ids, carries, draft_width
+        )
+
+        batch_states = [job.recurrent_state.target for job in batch_jobs] if self.target_recurrent else None
+        dummy_ids = torch.zeros((batch_size, draft_width), dtype = torch.long)
+        params = {
+            "attn_mode": "flash_attn",
+            "block_table": block_index,
+            "cache": self.cache,
+            "cache_seqlens": cache_seqlens,
+            "positions": positions,
+            "recurrent_states": batch_states,
+            "recurrent_history": batch_states is not None,
+            "draft_embedding": draft_emb,
+            "use_lora": True,
+            "causal": False,
+            "skip_lm_head": True,
+        }
+        if self.prev_ids:
+            seq_list = [seq for job in batch_jobs for seq in job.sequences]
+            seq_kvp = [seq.kv_position for seq in seq_list]
+            params["prev_ids"] = prev_ids(seq_list, seq_kvp, self.prev_ids)
+
+        hidden = self.model.forward(input_ids = dummy_ids, params = params)
+
+        # Immediately discard the draft pass's recurrent-state update (conv ring restored, base row untouched)
+        if batch_states is not None:
+            for st in batch_states:
+                if hasattr(st, "discard"):
+                    st.discard()
+                else:
+                    st.rewind(draft_width)
+
+        # Predict positions 1..draft_width-1 through target's LM head (or its sparse draft head),
+        # skipping unused position 0 and suppressing mask_token_id and any lm_head padding
+        head_params = {
+            "sparse_head": self._sparse_flag,
+            "export_draft_conf": self.draft_calibrator is not None,
+            "suppress_token_id": self.draft_model.mask_token_id,
+            "vocab_limit": self.draft_model.vocab_limit,
+        }
+        new_ids = self.model.lm_head_argmax(hidden[:, 1:, :], head_params)
+        w_out = min(window, new_ids.shape[-1])
+
+        if self.draft_calibrator is not None:
+            conf = head_params["draft_conf"][:batch_size, :].float().cpu()
+            ids_full = new_ids[:batch_size, :].cpu()
+            cal = self.draft_calibrator
+            w_used = max(cal.reach_cut(r) for r in conf[:, :w_out].tolist())
+            self._draft_conf_round = {"ids": ids_full, "conf": conf, "window": w_used}
+            if w_used == 0:
+                return None
+            w_out = w_used
+
+        self.draft_ids_pinned[:batch_size, :w_out].copy_(new_ids[:batch_size, :w_out])
+        return self.draft_ids_pinned[:, :w_out]
 
 
     def iterate_ngram_gen(self, results: list):
@@ -3629,7 +3779,6 @@ class Generator:
             return None
         bsz, seqlen = flight.fwd.input_ids.shape
         shape = (bsz, seqlen, 1)
-        n = bsz * seqlen
         held = []
         # One multi-tensor copy per dtype (the fused path takes a single dtype)
         copies = {}
@@ -3639,6 +3788,9 @@ class Generator:
                 f"staggered decode: a first-card layer staged a pass of shape {l.spec_shape}, the pass in flight is {shape}"
             if bufs is None:
                 bufs = entry[1] = tuple(torch.empty_like(t) for t in (l.spec_conv, l.spec_beta, l.spec_g))
+            # The rows the pass staged: one per token and row, num_householder per token for a Gated DeltaProduct
+            # layer (GDNLayerState.staged_views: its updates per token are folded into the scan's sequence)
+            n = bsz * seqlen * getattr(l, "num_householder", 1)
             for t, b in zip((l.spec_conv, l.spec_beta, l.spec_g), bufs):
                 dsts, srcs = copies.setdefault(t.dtype, ([], []))
                 dsts.append(b[:n])
@@ -3916,6 +4068,11 @@ class Generator:
         sampling filters start); the results list is the one of the iterate() call that resumes
         the step, which need not be the call that started it (iterate_staggered).
         """
+        # Whether the MTP head took a pass for this step (iterate_draftmodel_mtp_gen, or the fold it drafted from):
+        # read before the yield, so a staggered group reads its own draft's, whatever the other group drafts while
+        # this one's pass is in flight (upstream 7b453c26: the pause repair after verification, pre_mtp_hidden)
+        mtp_stepped = getattr(self, "_mtp_stepped", False)
+        self._mtp_stepped = False
         # The cost policy's round of this step's window (iterate_draftmodel_mtp_gen made it, for
         # this step only)
         dw, self._dw_round = self._dw_round, None
@@ -4049,6 +4206,11 @@ class Generator:
         p_export_states = params.get("export_states")
         p_cache_seqlens = params.get("cache_seqlens")
         params = None
+
+        private_mtp = self.draft_model and self.mtp_draft and not self.draft_model.caps.get("draft_uses_target_cache")
+        # Snapshot each row's pre-step carry before sampling: a banned-string rewind clears
+        # job.mtp_last_hidden, but position K still needs its K/V written when the rewind lands at K.
+        pre_mtp_hidden = [job.mtp_last_hidden for job in batch_jobs] if private_mtp and not mtp_stepped else None
 
         # Background filters were launched before forward(); synchronous filters run now to overlap CPU work with
         # queued GPU execution as much as possible.
@@ -4199,14 +4361,44 @@ class Generator:
                     continue
                 job_logits = batch_logits[a:b, :, :]
                 rng_state = job.rng.getstate()
-                staged = []
-                for i in range(W):
-                    sampled = job.receive_logits(job_logits[:, i:i + 1, :])
-                    is_cuda = sampled[0].is_cuda and sampled[0].numel() == 1
-                    if is_cuda:
-                        pinned_w[r:r + 1, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True)
-                        sampled = (pinned_w[r:r + 1, i:i + 1],) + sampled[1:]
-                    staged.append((sampled, False))
+                if (
+                    W > 1
+                    and getattr(job.sampler, "is_greedy", False)
+                    and job.new_tokens >= 1
+                    and job.device_logit_mask is None
+                    and not job.return_probs
+                    and job.return_top_tokens <= 0
+                ):
+                    # Pure greedy over independent draft positions: one batched argmax + one pinned
+                    # D2H copy over (1, W, V) instead of W separate launches and copies. Keep the
+                    # RNG draw count identical to the serial loop for downstream rewind equivalence.
+                    for _ in range(W):
+                        job.rng.randint(0, (1 << 32) - 1)
+                    tokens = job.sampler.forward(
+                        job_logits,
+                        None,
+                        0,
+                        self.tokenizer,
+                    )
+                    if tokens.is_cuda:
+                        dst = pinned_w[r:r + 1, :W]
+                        dst.copy_(tokens.view(1, W), non_blocking = True)
+                        tokens = dst
+                    else:
+                        tokens = tokens.view(1, W)
+                    staged = [
+                        ((tokens[:, i:i + 1], None, None, None), False)
+                        for i in range(W)
+                    ]
+                else:
+                    staged = []
+                    for i in range(W):
+                        sampled = job.receive_logits(job_logits[:, i:i + 1, :])
+                        is_cuda = sampled[0].is_cuda and sampled[0].numel() == 1
+                        if is_cuda:
+                            pinned_w[r:r + 1, i:i + 1].copy_(sampled[0].view(1, 1), non_blocking = True)
+                            sampled = (pinned_w[r:r + 1, i:i + 1],) + sampled[1:]
+                        staged.append((sampled, False))
                 staged_jobs[id(job)] = (staged, rng_state)
             # Also with nothing staged: the serial walk below waits for this pass anyway. Unless every job's
             # window was sampled at once above, whose readback has waited for the pass already
@@ -4427,6 +4619,42 @@ class Generator:
                 ds = job.recurrent_state.draft
                 ds.rewind(max(0, ds.last_history - accepted_drafts))
 
+        # Update SoloSpec soft-embedding carry from the verifier's unverified tail logits
+        if self.solospec_draft:
+            mask_id = self.draft_model.mask_token_id
+            carry_topk = self.draft_model.config.carry_topk
+            completed_set = {id(jb) for jb in completed_jobs}
+            requeue_set = {id(jb) for jb in requeuing_jobs}
+            W = batch_logits.shape[1]
+            row_idx = 0
+            for job, a_idx, b_idx in zip(self.active_jobs, logit_mapping[:-1], logit_mapping[1:]):
+                if a_idx == b_idx:
+                    continue
+                accepted_length = accepted_lengths[row_idx]
+                row_idx += 1
+                if (
+                    draft_tokens is None
+                    or id(job) in rewound_jobs
+                    or id(job) in completed_set
+                    or id(job) in requeue_set
+                ):
+                    for seq in job.sequences:
+                        seq.solospec_carry = None
+                    continue
+                carry_len = W - accepted_length - 1
+                if carry_len > 0:
+                    vlim = self.draft_model.vocab_limit
+                    for s_idx, seq in enumerate(job.sequences):
+                        tail_slice = batch_logits[a_idx + s_idx, accepted_length : W - 1, :vlim] if vlim else batch_logits[a_idx + s_idx, accepted_length : W - 1, :]
+                        tail = tail_slice.float()
+                        tail[:, mask_id] = -float("inf")
+                        vals, idxs = tail.topk(carry_topk, dim = -1)
+                        probs = torch.softmax(vals, dim = -1)
+                        seq.solospec_carry = (idxs, probs)
+                else:
+                    for seq in job.sequences:
+                        seq.solospec_carry = None
+
         # Accept new target_hidden if DFlash. DFlash draft models can update their cache from target-model hidden
         # states for the tokens accepted above, keeping draft and target cache layouts aligned.
         if self.dflash_draft:
@@ -4452,12 +4680,20 @@ class Generator:
         # Accept new target_hidden if MTP. MTP draft models can update their cache from target-model hidden
         # states for the tokens accepted above, keeping draft and target cache layouts aligned.
         if self.mtp_draft and self.mtp_batched_update:
+            # (upstream's pause repair before the fork's update, as before upstream's own: _mtp_pause_repair)
+            if pre_mtp_hidden is not None:
+                self._mtp_pause_repair(pre_mtp_hidden, seq_kvp, batch_ids, block_index, p_cache_seqlens,
+                                       p_export_states[-1], active_embeddings, batch_size)
             self._mtp_update(
                 jobs, logit_mapping, batch_ids, block_index, p_cache_seqlens, p_export_states[-1],
                 accepted_lengths, rewound_jobs, completed_jobs + requeuing_jobs, draft_tokens, dw,
+                seq_kvp = seq_kvp if private_mtp else None,
             )
         elif self.mtp_draft:
             target_hidden = p_export_states[-1]
+            if pre_mtp_hidden is not None:
+                self._mtp_pause_repair(pre_mtp_hidden, seq_kvp, batch_ids, block_index, p_cache_seqlens,
+                                       target_hidden, active_embeddings, batch_size)
             accepted_idx = 0
             for job, a_idx, b_idx in zip(jobs, logit_mapping[:-1], logit_mapping[1:]):
                 if a_idx == b_idx:
@@ -4465,11 +4701,13 @@ class Generator:
                 accepted_length = accepted_lengths[accepted_idx]
                 accepted_idx += 1
 
-                # A banned-string rewind invalidated this job's carry; leave it unset so drafting pauses until the
-                # next target forward provides a fresh one, and don't propagate hidden states from the abandoned
-                # window into the draft cache
-                if id(job) in rewound_jobs:
-                    continue
+                # On a banned-string rewind the retry reuses its input token. If it falls inside
+                # this window, repair through that input, not through the abandoned proposals.
+                rewound = id(job) in rewound_jobs
+                if rewound:
+                    accepted_length = len(job.sequences[0].sequence_ids) - seq_kvp[a_idx]
+                    if not private_mtp or accepted_length <= 1:
+                        continue
 
                 # Position K was drafted from the last target state already. Replace accepted
                 # speculative positions K+1..K+A-1 with the corresponding target-state inputs.
@@ -4484,6 +4722,9 @@ class Generator:
                             "target_hidden": target_hidden[a_idx:b_idx, :accepted_length - 1, :],
                         },
                     )
+
+                if rewound:
+                    continue
 
                 # The next unprocessed token is paired with the preceding target hidden state, and with
                 # anything else the drafter had the target export for that position
@@ -4541,8 +4782,39 @@ class Generator:
             return None
 
 
+    def _mtp_pause_repair(self, pre_mtp_hidden, seq_kvp, batch_ids, block_index, cache_seqlens, target_hidden,
+                          active_embeddings, batch_size):
+        """
+        Upstream's (004f335b, 7b453c26; moved here by the fork so that both MTP update paths take it): a zero
+        draft window or a batch peer without a carry skips the MTP pass for the whole batch (even when a hybrid
+        suffix match still supplies proposals), and the target then advances over a position the head's cache
+        never got. Populate position K's K/V here, after _sync_verify_pass() has handed CPU MoE hot-polling to the
+        draft worker, from each row's carry as it was before sampling (pre_mtp_hidden: a banned-string rewind
+        clears job.mtp_last_hidden, but position K still needs its K/V written when the rewind lands at K).
+        """
+        # At position zero use the same zero state as prompt prefill. A retry after a rewind
+        # also has no carry, but its input is unchanged and already has valid K/V.
+        rows = [i for i in range(len(pre_mtp_hidden)) if pre_mtp_hidden[i] is not None or not seq_kvp[i]]
+        if rows:
+            hidden = [pre_mtp_hidden[i] if seq_kvp[i] else torch.zeros_like(target_hidden[:1, :1])
+                      for i in rows]
+            # Fork: the rows by index, copies, also when they are all of them (upstream passes the views): the ids,
+            # block table and positions are views of the step's pinned staging, uploaded without a wait, and with a
+            # staggered decode or a chunk beside it on the head's card the next step can stage over them before the
+            # upload runs. Upstream has nothing else keeping that stream busy
+            sel = rows
+            self.draft_model.prefill(batch_ids[sel, :1], {
+                "attn_mode": "flash_attn",
+                "block_table": block_index[sel],
+                "cache": self.draft_cache,
+                "cache_seqlens": cache_seqlens[sel],
+                "indexed_embeddings": active_embeddings,
+                "target_hidden": hidden[0] if len(hidden) == 1 else torch.cat(hidden, dim = 0),
+            })
+
+
     def _mtp_update(self, jobs, logit_mapping, batch_ids, block_index, cache_seqlens, target_hidden,
-                    accepted_lengths, rewound_jobs, done_jobs, draft_tokens, dw = None):
+                    accepted_lengths, rewound_jobs, done_jobs, draft_tokens, dw = None, seq_kvp = None):
         """
         The MTP head's update after a verification (mtp_batched_update), in place of a head pass per
         job that accepted a draft (positions K+1..K+A-1, the accepted drafts with the target's hidden
@@ -4554,8 +4826,10 @@ class Generator:
         jobs that accepted a draft (a job that ended or was requeued, whose pages may end at K+W, or
         a window that is not the head's own: a hybrid round, the calibrated draft, which drafts step
         by step) get one batched pass over K+1..K+A-1 (_mtp_update_pass). A job a banned-string
-        rewind abandoned gets neither (its carry is gone; drafting pauses until the next target pass,
-        as without the switch).
+        rewind abandoned is not folded and keeps no carry (drafting pauses until the next target
+        pass); as upstream's since 004f335b, with the head's cache its own (seq_kvp given), the
+        retry's input token, when it falls inside this window, gets the positions up to it repaired
+        through the accepted drafts, not through the abandoned proposals (in the batched pass).
 
         Why writing past a job's accepted tokens is harmless: the head's cache has the target's page
         layout, attention reads stop at each row's position, and a job's position only moves forward
@@ -4587,6 +4861,12 @@ class Generator:
             n = accepted_lengths[row]
             row += 1
             if id(job) in rewound_jobs:
+                # (upstream 004f335b: repair through the retry's input, which reuses its input token; the carry
+                # stays unset until the target advances again)
+                if seq_kvp is not None:
+                    n_retry = len(job.sequences[0].sequence_ids) - seq_kvp[a]
+                    if n_retry > 1:
+                        updates.append((job, a, n_retry))
                 continue
             # As without the switch: what the regular draft pass starts from, should this job need one
             job.mtp_last_hidden = target_hidden[a:b, n - 1:n, :].clone()
@@ -4727,6 +5007,9 @@ class Generator:
         if self.num_draft_tokens > 1:
             temp_hidden = torch.cat([f[2] for f in folds], dim = 0)
         self.mtp_update_stats["fold_drafts"] += 1
+        # The fold was the head's pass at this position: its K/V are written, as a draft step writes them
+        # (upstream's pause repair in iterate_gen, pre_mtp_hidden, is for a step the head did not take)
+        self._mtp_stepped = True
         return 1, temp_hidden, (conf.view(-1).tolist() if conf is not None else None)
 
 
@@ -4894,8 +5177,9 @@ class Generator:
                     continue
 
                 # Make sure the job we're about to add doesn't skip a job that's been skipped too many times
-                # Fork (admission_backfill): unless it leaves that job its room
-                waiting = [j for j in skipped_jobs if j.skips >= j.max_skips]
+                # Fork (admission_backfill): unless it leaves that job its room. (A job made with max_skips = None
+                # may be passed over any number of times: it never holds the queue, upstream 77029fb4)
+                waiting = [j for j in skipped_jobs if j.max_skips is not None and j.skips >= j.max_skips]
                 if waiting:
                     if not getattr(job, "admission_held", False):
                         job.admission_held = True
@@ -5142,10 +5426,12 @@ class Generator:
             for r in results:
                 idx = order[r["serial"]]
                 if r["stage"] == "error":
-                    # A per-job failure was contained by reap_failed_job; surface the
-                    # original exception to this caller rather than returning a silently
-                    # truncated completion. Jobs from the same batch that are still in
-                    # flight are left to the generator's normal queue handling.
+                    # A per-job failure was contained by reap_failed_job; cancel any
+                    # remaining jobs from this batch before surfacing the original
+                    # exception so they do not leak into subsequent generate() calls.
+                    for job in self.active_jobs + self.pending_jobs:
+                        if job.serial_number in order:
+                            self.cancel(job)
                     raise r["error"]
                 if r["stage"] == "streaming":
                     text = r.get("text", "")

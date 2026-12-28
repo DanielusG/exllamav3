@@ -134,7 +134,10 @@ def hist_prefill_weight() -> float:
     What one expert selection of a prefill-size batch (at least the CPU expert host's
     stream_min_rows rows: a prompt chunk) counts in the dynamic placement, against 1 for a
     selection of a decode-size batch (EXL3_MOE_HIST_PREFILL_WEIGHT, read at every sweep and at
-    every prefill-size batch; default 1: every selection counts the same, as upstream).
+    every prefill-size batch). Unset (or not a number), such selections are not counted at all,
+    as upstream's since 1.7.5 (c9478145, "Exclude prefill chunks from decode routing histogram"),
+    and the weight in force is 0; before 1.7.5 upstream counted them as a decode's, which is the
+    weight 1 here (hist_prefill_weight_set).
 
     The two do not cost the same. A decode step waits for the CPU worker in every layer that
     picked at least one CPU-resident expert, so a missed selection there is paid in full, token
@@ -146,13 +149,29 @@ def hist_prefill_weight() -> float:
     its ingestion goes from 7.64 to 7.87 s. Prompt tokens outnumber generated ones by orders of
     magnitude, so with equal weights they decide the placement alone.
 
-    With the weight at 1 nothing is counted apart (no second histogram, no fold). The sweep is
-    where it applies: under promote-on-miss, which does not sweep, the library ignores it.
+    With the weight at 1 nothing is counted apart (no second histogram, no fold); any other
+    weight the operator gives, 0 included, counts them apart, folded in at that weight at the
+    sweep. The sweep is where it applies: under promote-on-miss, which does not sweep, a weight
+    given counts as 1.
     """
+    raw = os.environ.get("EXL3_MOE_HIST_PREFILL_WEIGHT", "").strip()
     try:
-        return max(0.0, float(os.environ.get("EXL3_MOE_HIST_PREFILL_WEIGHT", "1")))
+        return max(0.0, float(raw)) if raw else 0.0
     except ValueError:
-        return 1.0
+        return 0.0
+
+
+def hist_prefill_weight_set() -> bool:
+    """Whether EXL3_MOE_HIST_PREFILL_WEIGHT gives a weight (a number); if not, prefill-size selections are not
+    counted (hist_prefill_weight), as upstream's since 1.7.5"""
+    raw = os.environ.get("EXL3_MOE_HIST_PREFILL_WEIGHT", "").strip()
+    if not raw:
+        return False
+    try:
+        float(raw)
+        return True
+    except ValueError:
+        return False
 
 
 @torch.inference_mode()
@@ -182,11 +201,11 @@ def run_pending_swap_sweeps(infer_params):
         for h in {m.cpu_host for m in reg}:
             assert int(h.v_jobs_head[0]) == int(h.v_jobs_tail[0]), \
                 "swap sweep: job ring not drained after all-device sync"
-    # The prefill-size counts kept apart (hist_prefill_weight not 1) go into every layer's
+    # The prefill-size counts kept apart (a hist_prefill_weight other than 1 given) go into every layer's
     # histogram now, with their weight, before any layer is swept: whoever reads the histograms
     # around a sweep (the sweep itself, a server's telemetry wrapped around _split_sweep_layer,
     # also for the layers the swap budget does not reach) then sees one consistent set. Nothing
-    # is kept apart at weight 1, and nothing is read or folded then
+    # is kept apart without a weight or at weight 1, and nothing is read or folded then
     apart = [m for m in reg if getattr(m, "_split_hist_pf", None) is not None]
     if apart:
         w_pf = hist_prefill_weight()
@@ -376,7 +395,9 @@ def _split_promote_decide(ps, rows):
     slot's last reader was a previous pass). (4) The worker slots promotions freed take the least-used unrouted
     residents, copied out on the promotion stream; the map flips once the copy has landed (_split_promote_land).
     Every transfer leaves the expert live where it was until its copy is complete, so a route always finds valid
-    weights. Nothing is issued after a prefill-size pass (its stager reads worker slots)."""
+    weights. Prefill-size passes return early so prompt chunks neither snapshot nor decay decode hit counts."""
+    if rows >= ps.modules[0].cpu_host.stream_min_rows:
+        return
     import time
     t0 = time.perf_counter()
     debug = os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG")
@@ -395,7 +416,7 @@ def _split_promote_decide(ps, rows):
             ev.record(torch.cuda.current_stream(d))
             ps.snap_ev[d] = ev
             hist.mul_(_PROMOTE_DECAY)
-    if have and rows < ps.modules[0].cpu_host.stream_min_rows:
+    if have:
         import numpy as np
         resident = ps.mp < ps.first
         quiet = resident & ~routed & ~ps.busy                 # demotion candidates
@@ -551,7 +572,7 @@ _CPU_GATED_ACTS = ("silu", "gelu", "swiglu_oai", "swiglu_softcap")
 class BlockSparseMLP_CPU:
 
     # Dynamic placement: selections of prefill-size batches since the last sweep, kept apart
-    # from _split_hist (made on first use, _split_hist_apart) while the prefill weight is not 1,
+    # from _split_hist (made on first use, _split_hist_apart) while a prefill weight other than 1 is given,
     # until the sweep folds them in with their weight (hist_prefill_weight, _split_hist_fold)
     _split_hist_pf = None
 
@@ -562,7 +583,7 @@ class BlockSparseMLP_CPU:
         sliced = self.num_local_experts is not None and self.num_local_experts != self.num_experts
         if sliced or (split and self.routing_first is not None):
             return "the layer holds a slice of its experts"
-        if not (self.activation_fn in _CPU_GATED_ACTS if self.gated else self.activation_fn == "relu2"):
+        if not (self.activation_fn in _CPU_GATED_ACTS if self.gated else self.activation_fn in ("relu2", "clamped_relu2")):
             return f"the {self.activation_fn} activation of {'gated' if self.gated else 'gateless'} experts " \
                    f"is not implemented on the CPU"
         return None
@@ -731,12 +752,12 @@ class BlockSparseMLP_CPU:
         big prefill batches take the single-phase streamed path, which overlaps internally.
         Expert ids ship in the worker's local range with -1 sentinels for GPU-resident
         picks. The selections of a prefill-size batch, from whichever thread, are the ones a
-        prefill weight applies to (_split_hist_apart): the decode-size paths count into
+        prefill weight applies to (_split_hist_prefill): the decode-size paths count into
         _split_hist, the fused issue in its kernel."""
         self._put_prefill_gpu_counts(None)
         if self._split_map is not None:
             self._split_submit_rows = bsz
-            self._split_swap_tick()
+            self._split_swap_tick(bsz)
             if self._split_spares and bsz >= self.cpu_host.stream_min_rows and self._split_pending:
                 # The streamed prefill's stager reads worker slots a demotion may still be writing:
                 # let the transfers land first (a prefill step is long anyway)
@@ -759,7 +780,9 @@ class BlockSparseMLP_CPU:
             sel_cpu = self._split_translate(selected_experts)
             return None, self._split_hold(self.cpu_host.submit_issue(
                 self.cpu_layer_idx, y, sel_cpu, routing_weights))
-        # (fork: prefill = True, the hits of a prefill-size batch go where _split_hist_apart says)
+        # Prefill chunks translate through the placement map, their hits counted where the prefill weight says
+        # (fork: _split_translate(prefill = True), _split_hist_prefill): by default not at all, as upstream's since
+        # 1.7.5, so that multi-thousand-token prompts never drown out decode routing frequencies
         sel_cpu = self._split_translate(selected_experts, prefill = True)
         # Single unified histogram over all physical slots [0..first+E_cpu) so both the GPU-resident
         # path and the streamed CPU path share one host sync instead of two. Under dynamic placement,
@@ -796,15 +819,17 @@ class BlockSparseMLP_CPU:
         return partial, None
 
     def _split_translate(self, selected_experts, prefill = False):
-        """Copy-path selection translate: dynamic placement runs the map kernel (hit counts,
+        """Copy-path selection translate: dynamic placement runs the map kernel (optional hit counts,
         in-place physical-slot translate -- the bsz-1 routing statics are read by captured
         graphs at baked addresses -- and the worker-side selection with -1 sentinels for
         GPU-resident picks); the static split is a tail offset. The hits of a prefill-size
-        batch go where _split_hist_apart says."""
+        batch go where _split_hist_prefill says."""
         if self._split_map is None:
             return (selected_experts - self.cpu_split_first).clamp_min(-1)
-        hist = self._split_hist_apart() if prefill else None
-        if hist is None:
+        if prefill:
+            # (None: not counted, upstream's since 1.7.5, without a prefill weight given, the default)
+            hist = self._split_hist_prefill()
+        else:
             hist = self._split_hist
         n = selected_experts.numel()
         if n > 2048 or current_lane():
@@ -825,23 +850,34 @@ class BlockSparseMLP_CPU:
             buf, self.cpu_split_first)
         return sel_cpu
 
-    def _split_hist_apart(self):
+    def _split_hist_prefill(self):
         """
-        The histogram a prefill-size batch's selections are counted in when they are kept apart
-        from _split_hist: _split_hist_pf, made on first use (a layer's batches of that size come
-        from one thread at a time: the generator's, the prefill thread's, or the pipeline lane of
-        the layer's card). None, and they go to _split_hist as upstream's, while the prefill
-        weight is 1 (hist_prefill_weight, read here at every such batch so the weight in force
-        decides, whenever it was set) or under promote-on-miss: the first registered split
-        module has spare GPU slots, and _split_swap_tick steps promotions instead of sweeping.
-        Promote decays and snapshots _split_hist at every step and reads the routes of a step
-        from it; nothing would fold a second histogram in.
+        The histogram a prefill-size batch's selections are counted in (fork: the prefill weight,
+        hist_prefill_weight, read here at every such batch so the weight in force decides, whenever
+        it was set): None without a weight given, its default, and they are not counted, as
+        upstream's since 1.7.5; _split_hist at weight 1, as upstream's before 1.7.5, and under
+        promote-on-miss (the first registered split module has spare GPU slots, and
+        _split_swap_tick steps promotions instead of sweeping: promote decays and snapshots
+        _split_hist at every step and reads the routes of a step from it, nothing would fold a
+        second histogram in); at any other weight given, 0 included, the histogram kept apart,
+        _split_hist_apart, folded in at the sweep.
         """
-        if hist_prefill_weight() == 1.0:
+        if not hist_prefill_weight_set():
             return None
+        if hist_prefill_weight() == 1.0:
+            return self._split_hist
         reg = getattr(self.config.infer_params, "moe_cpu_swap_modules", None)
         if reg and getattr(reg[0], "_split_spares", 0):
-            return None
+            return self._split_hist
+        return self._split_hist_apart()
+
+    def _split_hist_apart(self):
+        """
+        _split_hist_pf, the histogram a prefill-size batch's selections are counted in when they
+        are kept apart from _split_hist (_split_hist_prefill), made on first use (a layer's batches
+        of that size come from one thread at a time: the generator's, the prefill thread's, or the
+        pipeline lane of the layer's card); the sweep folds it in at the prefill weight.
+        """
         pf = self._split_hist_pf
         if pf is None:
             with torch.inference_mode():
@@ -1289,26 +1325,37 @@ class BlockSparseMLP_CPU:
         return True
 
 
-    def _split_swap_tick(self):
+    def _split_swap_tick(self, rows: int | None = None):
         """Dynamic placement sweep trigger: the first registered module counts decode
         steps; every EXL3_MOE_CPU_SWAP_INTERVAL steps, quiesce (one full synchronize,
         every issued worker job's collect is already enqueued, so after the sync the ring is
         drained and the child idle) and let each split layer promote its hottest CPU experts
-        into the slots of its coldest GPU experts."""
+        into the slots of its coldest GPU experts.
+
+        rows: the pass's rows (fork: passed by cpu_split_submit, since the decode on lane 0
+        and a chunk on a lane both submit through the first module, and the attribute
+        _split_submit_rows, which upstream reads here, can be the other thread's by then;
+        None reads the attribute, as upstream)"""
         ip = self.config.infer_params
         reg = ip.moe_cpu_swap_modules
         if reg[0] is not self:
             return
-        self._swap_tick_count += 1
-        self._split_step_count += 1
-        if self._split_step_count % _STATS_SAVE_INTERVAL == 0:
-            save_expert_stats(ip)
+        if rows is None:
+            rows = self._split_submit_rows
+        is_prefill = rows >= self.cpu_host.stream_min_rows
+        if not is_prefill:
+            self._swap_tick_count += 1
+            self._split_step_count += 1
+            if self._split_step_count % _STATS_SAVE_INTERVAL == 0:
+                save_expert_stats(ip)
         if self._split_spares:
             # Promote-on-miss replaces the sweep: the landed transfers take effect ahead of this pass's translates,
             # and the pass is decided once its launches are queued (promote_tick)
             promote_tick(ip)
             ps = _split_promote_land(ip, reg)
-            ps.decide_rows = self._split_submit_rows
+            ps.decide_rows = rows
+            return
+        if is_prefill:
             return
         interval = int(os.environ.get("EXL3_MOE_CPU_SWAP_INTERVAL", 128))
         if self._swap_tick_count < interval:

@@ -94,6 +94,8 @@ def _load_stubbed():
     # expert worker's hot polling and promote tick, its device copies and the staging of a decode step
     stub("model.prefill_pipeline", PrefillPipeline = types.SimpleNamespace(plan = lambda *a, **k: None))
     stub("model.moe_cpu_host", set_moe_cpu_hot = lambda *a, **k: None)
+    # (1.7.5, 603c31c4: the generator syncs a thread's torch thread count to the host-affinity cap)
+    stub("model.moe_cpu_affinity", sync_host_torch_threads = lambda: None)
     stub("modules.block_sparse_mlp_cpu", promote_tick = lambda *a, **k: None)
     stub("modules.hyperconnections", hc_flush = lambda params: params.pop("hc_pending", None))
     stub("util.device_copy", to_device = lambda t, d, *a, **k: t)
@@ -822,6 +824,7 @@ def make_generator(draft = True, stagger = False, num_draft_tokens = 1, max_batc
     g.hybrid_draft_tokens = 0
     g.hybrid_rounds = 0
     g.dflash_draft = False
+    g.solospec_draft = False        # (1.7.5: upstream's SoloSpec drafter)
     g.draft_calibrator = None
     g._draft_conf_round = None
     g.record_draft_stats = True
@@ -1537,3 +1540,32 @@ def test_a_stretch_ended_by_a_cancel_between_two_calls_is_reported_at_the_next_o
     _, g, _ = run("abc", True, min_jobs = 3, script = script)
     lines = stretch_lines(capsys)
     assert len(lines) == 1 and calls_of(lines[0]) == g.stagger_stats["steps"] == 12
+
+
+def test_the_hold_copies_every_row_a_gated_delta_product_layer_staged():
+    """A Gated DeltaProduct layer (NemoChonk, num_householder 3) stages three scan rows per token and row
+    (GDNLayerState.staged_views, its source run on a stand-in): the hold copies all of them, so the rewind
+    after the group's sampling replays the pass's every update, not its first third"""
+    gdn = os.path.join(REPO, "exllamav3", "modules", "gated_delta_net.py")
+    ns = {}
+    exec("def staged_views" + _method_source(gdn, "GDNLayerState", "staged_views").split("def staged_views", 1)[1]
+         .replace("\n    ", "\n"), ns)
+    P, bsz, seqlen, rows = 3, 2, 3, 4 * 3 * 3
+    l = types.SimpleNamespace(
+        max_history = 2, max_batch_size = 4, num_householder = P, spec_shape = None,
+        spec_conv = torch.zeros((rows, 5), dtype = torch.bfloat16), spec_beta = torch.zeros((rows, 2), dtype = torch.bfloat16),
+        spec_g = torch.zeros((rows, 2)))
+    for t, v in zip(ns["staged_views"](l, bsz, seqlen), (1, 2, 3)):
+        assert t.shape[:2] == (bsz, seqlen * P)
+        t.fill_(v)
+    flight = types.SimpleNamespace(fwd = types.SimpleNamespace(
+        params = {"recurrent_history": True}, input_ids = torch.zeros((bsz, seqlen), dtype = torch.long)))
+    me = types.SimpleNamespace(_stagger_spec_layers = lambda: entries, stagger_stats = {"spec_holds": 0})
+    entries = [[l, None]]
+    held = GEN.Generator._stagger_hold_spec(me, flight)
+    assert held is not None and me.stagger_stats["spec_holds"] == 1
+    (got_l, bufs, shape), = held
+    assert got_l is l and shape == (bsz, seqlen, 1)
+    n = bsz * seqlen * P
+    for b, src, v in zip(bufs, (l.spec_conv, l.spec_beta, l.spec_g), (1, 2, 3)):
+        assert torch.equal(b[:n], src[:n]) and bool((b[:n] == v).all()), "a staged row was not copied"

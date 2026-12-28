@@ -2763,7 +2763,7 @@ def evaluate_all(plan: dict, res: Results) -> list:
 
 SWITCHES_OFF = {
     "stagger_decode": False, "prefill_thread": False, "prefill_pipeline": False,
-    "tail_checkpoint_interval": 0, "hist_prefill_weight": 1.0, "disk_uncache": False,
+    "tail_checkpoint_interval": 0, "hist_prefill_weight": None, "disk_uncache": False,
     "mtp_batched_verify": False, "mtp_batched_update": False, "qsa_raw_tail": 0,
     "draft_window": "fixed", "draft_window_schedule": None,
     # Content-addressed multimodal pages: the generator's switch, and the embeddings' digests, which it

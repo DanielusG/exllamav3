@@ -15,7 +15,8 @@ from ..util.shm import check_shm_capacity
 from ..util.memory import check_host_memory, windows_memory_status
 from ..util.lane import current_lane, host_waits
 from .moe_cpu_affinity import (plan_host_cpus, parse_host_lps, default_worker_threads,
-                              apply_process_affinity, process_cpus)
+                              apply_process_affinity, process_cpus,
+                              set_host_torch_threads_cap, sync_host_torch_threads)
 from .model_tp_cuda import (
     cuda_host_register,
     cuda_host_unregister,
@@ -307,12 +308,14 @@ def _apply_host_affinity(threads: int, host_cores: int) -> bool:
     _HOST_AFFINITY_LIVE = 1
     # Cap PyTorch's CPU OpenMP pool to the host's pinned LP budget: leaving 24+ libgomp/vcomp
     # threads spinning on 1-2 LPs causes catastrophic barrier thrashing on CPU tensor ops
-    # (e.g. TableEmbedding / RAM RowTable index_select & unique at 32k tokens)
+    # (e.g. TableEmbedding / RAM RowTable index_select & unique at 32k tokens). Published via
+    # an epoch-guarded helper so pre-existing worker threads (e.g. server generation threads)
+    # apply the same cap on their next entry into the engine.
     host_threads = max(1, len(cpus))
     cur_torch_threads = torch.get_num_threads()
     if cur_torch_threads > host_threads:
         _HOST_ORIG_TORCH_THREADS = cur_torch_threads
-        torch.set_num_threads(host_threads)
+    set_host_torch_threads_cap(host_threads, restore = _HOST_ORIG_TORCH_THREADS)
     print(f" -- CPU MoE host affinity: host on LPs {[enc & 0xFFFF for enc in cpus]}")
     return True
 
@@ -334,8 +337,7 @@ def _restore_host_affinity():
     _HOST_ORIG_TORCH_THREADS = None
     _HOST_AFFINITY_THREADS = None
     err = apply_process_affinity(orig)
-    if orig_torch_threads is not None:
-        torch.set_num_threads(orig_torch_threads)
+    set_host_torch_threads_cap(None, restore = orig_torch_threads)
     if err is not None:
         print(f" !! CPU MoE host affinity: could not restore original mask: {err}")
     else:
@@ -1791,6 +1793,7 @@ class MoeCpuHost:
         return hs
 
     def begin_pass(self):
+        sync_host_torch_threads()
         if not self.started:
             self.ensure_started()
         if not self.started:
@@ -2269,6 +2272,14 @@ class MoeCpuHost:
             a = torch.empty(g.shape, dtype = torch.half, device = g.device)
             ext.softcap_swiglu_mul(g, u, a, spec["act_limit"], spec["act_limit2"])
             return a
+        if act == 6:
+            # NemoChonk's gateless clamped ReLU^2, relu(c * tanh(u / c))^2 with c = act_limit (the
+            # kernels' _clamped_relu2 and the worker's case 6). Fork: a fix, upstream 1.7.6 falls
+            # through to the plain relu^2 below on this per-expert path (found by the review of the
+            # 1.7.6 merge)
+            c = spec["act_limit"]
+            r = c * torch.tanh(torch.nn.functional.relu(u.float()) / c)
+            return (r * r).half()
         uf = torch.nn.functional.relu(u.float())
         return (uf * uf).half()
 

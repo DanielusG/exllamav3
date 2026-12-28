@@ -1,6 +1,7 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import deque
+import math
 import os
 from typing import Type
 import torch
@@ -132,6 +133,10 @@ class CacheLayer(ABC):
         """Tensors persisted for completed full pages in CPU/disk prefix cache tiers."""
         return self.get_tensors()
 
+    def copy_align(self) -> int:
+        """Token multiple a partial page copy has to end on."""
+        return 1
+
     @abstractmethod
     def storage_size(self):
         pass
@@ -215,10 +220,10 @@ class Cache:
             a model while its MTP head's cache has the ring (cache/qsa.py, check_raw_tail)
 
         :param sysmem:
-            If True, offload large sparse KV pools (QSA K/V + raw_k, DSA CSA pools) to pinned host RAM
-            accessed via zero-copy device views (pinned_cuda_view), keeping only the compact indexer
-            planes in VRAM. Defaults to EXL3_SPARSE_KV_SYSMEM=1 (False if unset). Setting sysmem=False
-            disables offload even if an environment variable is set
+            If True, offload large sparse KV pools (QSA K/V + raw_k, DSA CSA pools, sparse indexed MLA
+            caches) to pinned host RAM accessed via zero-copy device views (pinned_cuda_view), keeping
+            only the compact indexer planes in VRAM. Defaults to EXL3_SPARSE_KV_SYSMEM=1 (False if
+            unset). Setting sysmem=False disables offload even if an environment variable is set
 
         :param sysmem_num_layers:
             Maximum number of eligible sparse layers to offload to pinned host RAM (first N layers;
@@ -257,8 +262,12 @@ class Cache:
         # checks its own model (check_raw_tail)
         from .qsa import QSAPlanes, resolve_raw_tail, raw_tail_refusal, RAW_TAIL_ENV
         raw_tail = resolve_raw_tail(qsa_raw_tail)
-        has_qsa = any(getattr(a, "qsa_indexer", None) is not None for a in self.model.get_cache_layers())
-        if raw_tail and has_qsa and not model.caps.get("mtp_draft"):
+        # (a layer whose indexer does not compress, NemoChonk's compress_ratio 1, has no raw plane: the ring is
+        # not for it, _init_planes, and neither is the refusal)
+        indexers = [getattr(a, "qsa_indexer", None) for a in self.model.get_cache_layers()]
+        has_qsa = any(i is not None for i in indexers)
+        has_raw = any(getattr(i, "compress_ratio", 1) > 1 for i in indexers if i is not None)
+        if raw_tail and has_raw and not model.caps.get("mtp_draft"):
             why = raw_tail_refusal(model)
             if why:
                 print(f" !! Warning: QSA raw-key ring ({RAW_TAIL_ENV}) refused, {why}; the full raw plane is kept",
@@ -302,6 +311,9 @@ class Cache:
             saved = sum(l.raw_tail_saved_bytes() for l in rings)
             print(f" -- QSA raw keys: a ring of {raw_tail} tokens per page in {len(rings)} layers, "
                   f"{saved / 1024**2:.0f} MiB less than the full raw plane", flush = True)
+        elif raw_tail and has_qsa and not has_raw:
+            print(f" -- QSA raw keys: no ring ({RAW_TAIL_ENV}), the indexer of this model's sparse layers does not "
+                  f"compress and keeps no raw plane of its own", flush = True)
 
         # Attach recurrent (SWA/linear-attn) layers
         self.num_slots = max_batch_size
@@ -429,6 +441,10 @@ class Cache:
         """
         instance = instance or 0
         return self.layers[idx, instance].update_kv_direct(cache_seqlens, block_table, k, v, length)
+
+
+    def copy_align(self) -> int:
+        return math.lcm(*(layer.copy_align() for layer in self.layers.values()))
 
 
     def copy_page(

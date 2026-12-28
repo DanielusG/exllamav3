@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from ..model.config import Config
 from ..model.model_tp_alloc import TPAllocation
 from .module import Module
-from .linear import Linear
+from .linear import Linear, has_runtime_lora, lora_epoch
 from .quant import LinearFP16, LinearFP16Packed
 from .rmsnorm import RMSNorm
 from ..ext import exllamav3_ext as ext
@@ -143,6 +143,8 @@ class DSV4Compressor:
         self.fused_ready = False
         self.fused_inv_freq = None
         self.fused_norm_w = None
+        self._lora_epoch = -1
+        self._lora_any = False
 
 
     def make_bc(self, inv_freq):
@@ -236,9 +238,12 @@ class DSV4Compressor:
         bsz, seq, _ = x.shape
         if not self.fused_ready:
             self._build_fused()
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_epoch = lora_epoch.value
+            self._lora_any = has_runtime_lora(self.wkv, self.wgate)
         # The BC companion bypasses Linear.forward, which must run during conversion so the
-        # capture/override machinery sees the projection inputs
-        use_bc = self.bc is not None and seq <= self.BC_MAX_QLEN and \
+        # capture/override machinery sees the projection inputs, and while a runtime LoRA is attached
+        use_bc = self.bc is not None and seq <= self.BC_MAX_QLEN and not (self._lora_any and params.get("use_lora", True)) and \
             not any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
         if use_bc:
             self.bc.run(x[0], buf_kv, buf_gate, ovl, dest_a, dest_b, position, None, None,
@@ -462,6 +467,9 @@ class DSV4Attention(Module):
         self._one_idx = None
         self._fan_scratch = {}
         self._bgraph_state = {}
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_any = False
 
         if num_q_heads == 0:
             # Zero-width TP shard: no weights, no state, no caps (keeps the rank out of
@@ -631,6 +639,9 @@ class DSV4Attention(Module):
         self._one_idx = None
         self._fan_scratch = {}
         self._bgraph_state = {}
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_any = False
 
         # Hybrid cache pattern: fixed-size per-slot recurrent state (SWA ring, compressor
         # sub-window buffers, overlap snapshots) plus, for CSA/HCA layers, paged pools that
@@ -720,6 +731,9 @@ class DSV4Attention(Module):
         self._one_idx = None
         self._fan_scratch = {}
         self._bgraph_state = {}
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_any = False
         self._bc_dsa_batch = {}
         self._bc_dsa = {}
         self.wo_a_multi = None
@@ -938,13 +952,13 @@ class DSV4Attention(Module):
             for rl in exported["recurrent_layers"]:
                 rli = rl["cls"](module, **rl["args"])
                 module.recurrent_layers.append(rli)
-                module.tp_recurrent_lookup[rl["args"]["cache_id"]] = rli
+                module.tp_recurrent_lookup.setdefault(rl["args"]["cache_id"], []).append(rli)
             if len(exported["cache_layers"]):
                 module.has_split_cache = True
                 for cl in exported["cache_layers"]:
                     cli = cl["cls"](None, module, **cl["args"])
                     module.cache_layers.append(cli)
-                    module.tp_cache_lookup[cl["args"]["cache_id"]] = cli
+                    module.tp_cache_lookup.setdefault(cl["args"]["cache_id"], []).append(cli)
 
         module.device = device
         if not kwargs.get("skip_reduction"):
@@ -1121,7 +1135,7 @@ class DSV4Attention(Module):
             self._build_woa_multi()
 
         use_mg = (
-            self.wo_a_multi is not None and bsz == 1 and seq <= 32
+            self.wo_a_multi is not None and bsz == 1 and seq <= 32 and not (self._lora_any and params.get("use_lora", True))
             and not any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
         )
         if use_mg:
@@ -1155,8 +1169,23 @@ class DSV4Attention(Module):
         return self.wo_b.forward(o, params, out_dtype = out_dtype or self.out_dtype)
 
 
+    def _lora_refresh(self):
+        # The DSV4 decode graphs and fused projection fans read trellis/bc weights directly and
+        # have no LoRA stage: fall back to the Linear.forward path while any projection carries
+        # a runtime LoRA (recomputed on lora_epoch)
+        self._lora_epoch = lora_epoch.value
+        projs = [self.q_a, self.q_b, self.wkv, *self.wo_a, self.wo_b,
+                 self.idx_wq_b, self.idx_wk, self.idx_weights]
+        if self.compressor is not None:
+            projs += [self.compressor.wkv, self.compressor.wgate]
+        if self.indexer is not None:
+            projs += [self.indexer.wkv, self.indexer.wgate]
+        self._lora_any = has_runtime_lora(*projs)
+
     @override
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
         if self.num_q_heads == 0:
             # Zero-width TP shard: contribute nothing, keep the collective aligned
             y = torch.zeros_like(x, dtype = out_dtype or self.out_dtype)
@@ -1406,7 +1435,7 @@ class DSV4Attention(Module):
             # In TP workers rs.cache is an opaque id; resolve to this rank's replicated
             # pool layer before anything dereferences it (a V4.1 reader's pool is its owner's)
             owner = self.kv_owner if self.kv_owner is not None else self
-            kl = owner.tp_cache_lookup[rsg[0].cache] if self.tp_mode \
+            kl = owner.tp_cache_lookup[rsg[0].cache][layer_instance[1]] if self.tp_mode \
                 else rsg[0].cache.layers[(self.kv_source, layer_instance[1])]
             if "block_table" in params:
                 bt = get_for_device(params, "block_table", self.device)
@@ -1446,7 +1475,7 @@ class DSV4Attention(Module):
         """Per-slot layer state: direct on the parent, via the id-keyed lookup in TP
         workers (rs is a DSV4ExportedState there and rs.cache an opaque id)."""
         if self.tp_mode:
-            return self.tp_recurrent_lookup[rs.cache]
+            return self.tp_recurrent_lookup[rs.cache][layer_instance[1]]
         return rs.cache.get_recurrent_layer(layer_instance)
 
 
@@ -1510,7 +1539,7 @@ class DSV4Attention(Module):
         # owner's (6, MAX_B) array and block-table static, the input pointer is the only
         # patched parameter. Declines (no fan / non-exl3 projections) fall through to the
         # eager batched body below
-        if dsv4_batch_graph and B <= 8 and S <= 16 and R <= 32:
+        if dsv4_batch_graph and B <= 8 and S <= 16 and R <= 32 and not (self._lora_any and params.get("use_lora", True)):
             if not hasattr(self, "_bc_dsa_batch"):
                 self._bc_dsa_batch = {}
             bcd = self._bc_dsa_batch.get(id(rsl))
@@ -1601,8 +1630,11 @@ class DSV4Attention(Module):
                     qi[..., -self.rope_head_dim:], qi[..., -self.rope_head_dim:],
                     None, None, self.inv_freq_compress, 0, a_pos, None,
                     int(RopeStyle.GPTJ), 1.0, None, None, 1e-6, 0.0, 0.0, 0, 1, 0)
-                wts = g_tensor_cache.get(device, (R, Hi), torch.half, "dsv4_b_wts")
-                self.idx_weights.inner.bc.run(x.view(R, -1), wts)
+                if self._lora_any and params.get("use_lora", True):
+                    wts = self.idx_weights.forward(x.view(1, R, -1), params, out_dtype = torch.half).view(R, Hi)
+                else:
+                    wts = g_tensor_cache.get(device, (R, Hi), torch.half, "dsv4_b_wts")
+                    self.idx_weights.inner.bc.run(x.view(R, -1), wts)
                 # The score stride and the tile alignment both follow the kv tile, which the
                 # ladder may shrink on small-smem devices (smem.py)
                 from .attention_fn.smem import pick_config, shared_bytes, halving_ladder
@@ -1683,7 +1715,8 @@ class DSV4Attention(Module):
         comp_kv = comp_gate = idx_kv = idx_gate = q_idx = None
         need_q_idx = self.indexer is not None
 
-        if self.x_fan is not None and rows <= 32:
+        lora_any = self._lora_any and params.get("use_lora", True)
+        if self.x_fan is not None and rows <= 32 and not lora_any:
             f = self.x_fan
             shapes = [(self.q_a.out_features,), (self.head_dim,)]
             if self.compressor is not None:
@@ -1720,7 +1753,7 @@ class DSV4Attention(Module):
                 idx_kv = self.indexer.wkv.forward(xf, params)[0]
                 idx_gate = self.indexer.wgate.forward(xf, params)[0]
 
-        if need_q_idx and self.q_fan is not None and rows <= 32:
+        if need_q_idx and self.q_fan is not None and rows <= 32 and not lora_any:
             f2 = self.q_fan
             o2, cptr2, ahad2 = self._fan_outs(f2, "q", rows, [
                 (self.num_q_heads * self.head_dim,),
@@ -1732,7 +1765,7 @@ class DSV4Attention(Module):
                 f2["n"], cptr2)
             q = o2[0]
             q_idx = o2[1].view(1, rows, -1)
-        elif self.qb_multi is not None and rows <= 32:
+        elif self.qb_multi is not None and rows <= 32 and not lora_any:
             q = self._mgemm1(self.qb_multi, q_res, torch.half, "dsv4_qb1_ah")
             # qb_multi stands in when q_b and idx_wq_b can't share a fan, so the indexer query
             # still needs its own projection
@@ -1778,6 +1811,7 @@ class DSV4Attention(Module):
         # (it takes a layer without the per-head q norm): V4.1's pool readers, the owners whose
         # index keys come from idx_wk, the shared top-k and the candidate blocks are not in it
         if pre is None and bc_dsa_enable and seq <= 16 and x.dtype == torch.half and x.is_contiguous() \
+                and not (self._lora_any and params.get("use_lora", True)) \
                 and (self.kv_source is None or (self.kv_source == self.layer_idx and self.idx_wk is None)) \
                 and self.candidate_mode is None:
             if not hasattr(self, "_bc_dsa"):
@@ -1925,7 +1959,7 @@ class DSV4Attention(Module):
             self._build_x_fan()
 
         converting = any(k in params for k in ("capture", "quant_preserve", "ovr", "reconstruct"))
-        use_fan = self.x_fan is not None and seq <= 32 and not converting
+        use_fan = self.x_fan is not None and seq <= 32 and not converting and not (self._lora_any and params.get("use_lora", True))
         ec = (pos0 + seq) // self.compress_rate if self.kv_source is not None else 0
         topk_regime = self.indexer_mode is not None and ec > self.index_topk
         q_idx_pre = None

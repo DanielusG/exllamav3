@@ -20,6 +20,40 @@ from .config import Config
 from abc import ABC, abstractmethod
 
 
+class _LSDeviceContext:
+    """
+    Keeps the per-thread CUDA current device on the module's device across a layer-split module
+    loop. Module.prepare_for_device moves the tensor and stock ext wrappers self-guard on it,
+    so keeping the ambient device aligned prevents unguarded launches (new kernels, Triton
+    helpers, capture code) from running on the wrong device.
+
+    Modules are device-contiguous, so this costs at most one exchange per device transition plus
+    one restore. Uses _exchange_device / _maybe_exchange_device (matching torch.cuda.device):
+    restoring never creates a CUDA context on an idle device (e.g. cuda:0 under -gs 0,24,24).
+    """
+    __slots__ = ("prev", "cur")
+
+    def __init__(self):
+        self.prev = -1
+        self.cur = -1
+
+    def enter(self, device):
+        if device is None or getattr(device, "type", None) != "cuda":
+            return
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        if idx == self.cur:
+            return
+        prev = torch.cuda._exchange_device(idx)
+        if self.cur == -1:
+            self.prev = prev
+        self.cur = idx
+
+    def restore(self):
+        if self.cur != -1:
+            torch.cuda._maybe_exchange_device(self.prev)
+            self.cur = -1
+
+
 def _unload_keep_pinned(module):
     """Unload a module but leave its children placed on the split's attention device (caps["attn_device"],
     loaded ahead of it by _load_autosplit) where they are"""
@@ -340,19 +374,20 @@ class Model_LSMixin(ABC):
                         x_device = torch.device("cpu") if module.caps.get("prefer_cpu") or module.caps.get("x_cpu") else \
                             torch.device(active_devices[current_device_i])
 
-                        # Set VRAM limit if new device
+                        # Set VRAM limit if new device (skip devices already budgeted, e.g. attn_dev,
+                        # because set_memory_fraction_use adds current memory_reserved on top of use)
                         if load_device != torch.device("cpu") and load_device != prev_load_device:
                             prev_load_device = load_device
                             i = active_devices[current_device_i]
-                            if i not in touched_devices:
-                                touched_devices.append(i)
-                            i = active_devices[current_device_i]
-                            if reserve_per_device is not None:
-                                device_budget[i] = set_memory_fraction_reserve(reserve_per_device[i], i)
-                            elif use_per_device is not None:
-                                device_budget[i] = set_memory_fraction_use(use_per_device[i], i)
-                            else:
-                                raise RuntimeError("Logic error")
+                            if i not in device_budget:
+                                if i not in touched_devices:
+                                    touched_devices.append(i)
+                                if reserve_per_device is not None:
+                                    device_budget[i] = set_memory_fraction_reserve(reserve_per_device[i], i)
+                                elif use_per_device is not None:
+                                    device_budget[i] = set_memory_fraction_use(use_per_device[i], i)
+                                else:
+                                    raise RuntimeError("Logic error")
 
                         # (Re)create or backup hidden state (metadata)
                         if dummy_state is None:
@@ -374,7 +409,10 @@ class Model_LSMixin(ABC):
                                 config.stc.begin_deferred_load(arena = not pin)
                             module.load(load_device, max_chunk_size = max_chunk_size)
                             if defer:
-                                config.stc.end_deferred_load()
+                                # Keep the arena snapshot until the measuring forward and headroom
+                                # checks pass, so a post-load OOM rollback returns newly opened
+                                # 128 MiB slab blocks instead of pinning them on the spilled device
+                                config.stc.end_deferred_load(keep_snapshot = True)
                         if pin:
                             # Before the measuring forward, so the VRAM accounting reflects the
                             # pinned (host-resident) weights
@@ -410,14 +448,21 @@ class Model_LSMixin(ABC):
                                 ai = attn_dev.index
                                 transient = max(0, torch.cuda.max_memory_allocated(attn_dev) - attn_alloc_before)
                                 max_transient[ai] = max(max_transient.get(ai, 0), transient)
+                                alloc_now = torch.cuda.memory_allocated(attn_dev)
                                 free_now, _ = device_mem_info(attn_dev)
-                                reusable = free_now + torch.cuda.memory_reserved(attn_dev) - \
-                                    torch.cuda.memory_allocated(attn_dev)
-                                if torch.cuda.memory_allocated(attn_dev) + max_transient[ai] > device_budget[ai] or \
-                                    reusable < max_transient[ai] + autosplit_margin:
+                                reusable = free_now + torch.cuda.memory_reserved(attn_dev) - alloc_now
+                                if alloc_now + max_transient[ai] > device_budget[ai]:
+                                    budget_left = max(0, device_budget[ai] - alloc_now)
+                                    raise RuntimeError(
+                                        f"Insufficient VRAM budget on attention device cuda:{ai}: "
+                                        f"{budget_left >> 20} MiB of budget headroom left "
+                                        f"({alloc_now >> 20} / {device_budget[ai] >> 20} MiB allocated) "
+                                        f"for the largest transient measured on it ({max_transient[ai] >> 20} MiB)"
+                                    )
+                                if reusable < max_transient[ai] + autosplit_margin:
                                     raise RuntimeError(
                                         f"Insufficient VRAM on attention device cuda:{ai}: {reusable >> 20} MiB of "
-                                        f"headroom left for the largest transient measured on it "
+                                        f"physical headroom left for the largest transient measured on it "
                                         f"({max_transient[ai] >> 20} MiB) plus the {autosplit_margin >> 20} MiB margin"
                                     )
                             if measure:
@@ -430,7 +475,11 @@ class Model_LSMixin(ABC):
                                 out_bytes = dummy_state.untyped_storage().nbytes() if dummy_state.device == load_device else 0
                                 resident = torch.cuda.memory_allocated(load_device) - alloc_before - out_bytes + in_bytes
                                 if verbose and resident > (16 << 20):
-                                    new_statics = [(k.split("/")[-1], v.numel() * v.element_size())
+                                    # (fork: the cache keys are tuples since upstream 1.7.6, #792, the tag at index 3
+                                    # whatever the lane; upstream's k.split("/") raises there, and the server asks for
+                                    # this report with --moe-device-split)
+                                    new_statics = [(k[3] if isinstance(k, tuple) else k.split("/")[-1],
+                                                    v.numel() * v.element_size())
                                                    for k, (_, v) in g_tensor_cache.cache.items() if k not in statics_before]
                                     new_statics.sort(key = lambda t: -t[1])
                                     tags = ", ".join(f"{t} {n >> 20} MiB" for t, n in new_statics[:6] if n >= (1 << 20))
@@ -495,9 +544,11 @@ class Model_LSMixin(ABC):
                         # Dereference extra dummy tensors
                         extra_dummy_out_states = None
 
-                        # We're good. For CPU-offloaded MoE layers, wait for the worker process
-                        # to finish loading this module's expert weights before advancing, so
-                        # load progress stays honest and rollbacks can't outrun the child
+                        # We're good. Commit the arena snapshot and, for CPU-offloaded MoE layers,
+                        # wait for the worker process to finish loading this module's expert weights
+                        # before advancing, so load progress stays honest and rollbacks can't outrun
+                        # the child
+                        config.stc.commit_deferred_load()
                         for h in getattr(config, "moe_cpu_hosts", {}).values():
                             h.commit_module(module.key)
                         fail = False
@@ -532,6 +583,12 @@ class Model_LSMixin(ABC):
                         for am in attached_modules.get(idx, ()):
                             am.config.stc.abort_deferred_load()
                             am.unload()
+                            if load_device.type == "cuda":
+                                am.config.stc.release_arena(load_device.index)
+                        if load_device.type == "cuda":
+                            # No further modules will allocate on load_device; drop its open-block
+                            # list so no slabs stay pinned beyond live weights on that device
+                            config.stc.release_arena(load_device.index)
                         dummy_state = None
                         # States the failed attempt exported belong to the module now retried elsewhere
                         if params.get("export_states"):
@@ -582,11 +639,42 @@ class Model_LSMixin(ABC):
         """Run fwd_modules[a:b] of a prefill, or of a forward"""
         from ..modules.transformer import TransformerBlock
         mods = self.fwd_modules
-        if prefill:
+        ctx = _LSDeviceContext()
+        try:
+            if prefill:
+                for i in range(a, b):
+                    module, instance, idx = mods[i]
+                    params["layer_instance"] = instance
+                    params["prefill"] = (idx, instance) == self.last_kv_module_idx_instance
+                    ctx.enter(module.device)
+                    x = module.prepare_for_device(x, params)
+                    patched = "forward" in module.__dict__
+                    if patched:
+                        pending = params.pop("resid_pending", None)
+                        if pending is not None:
+                            x += pending
+                        if "hc_pending" in params:
+                            hc_flush(params)
+                    # Fold this block's MLP residual add into the next block's input norm (same section & device)
+                    nxt = mods[i + 1][0] if i + 1 < b else None
+                    params["resid_defer"] = (
+                        not patched and type(module) is TransformerBlock and
+                        type(nxt) is TransformerBlock and nxt.device == module.device and
+                        "forward" not in nxt.__dict__
+                    )
+                    x = module.forward(x, params)
+                params.pop("resid_defer", None)
+                pending = params.pop("resid_pending", None)
+                if pending is not None:
+                    x += pending
+                return x
+
             for i in range(a, b):
                 module, instance, idx = mods[i]
                 params["layer_instance"] = instance
-                params["prefill"] = (idx, instance) == self.last_kv_module_idx_instance
+                if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
+                    x = x[..., -num:, :].contiguous()
+                ctx.enter(module.device)
                 x = module.prepare_for_device(x, params)
                 patched = "forward" in module.__dict__
                 if patched:
@@ -595,7 +683,7 @@ class Model_LSMixin(ABC):
                         x += pending
                     if "hc_pending" in params:
                         hc_flush(params)
-                # Fold this block's MLP residual add into the next block's input norm (same section & device)
+                # A block may leave its final residual add to the next block's input norm (same device)
                 nxt = mods[i + 1][0] if i + 1 < b else None
                 params["resid_defer"] = (
                     not patched and type(module) is TransformerBlock and
@@ -603,34 +691,9 @@ class Model_LSMixin(ABC):
                     "forward" not in nxt.__dict__
                 )
                 x = module.forward(x, params)
-            params.pop("resid_defer", None)
-            pending = params.pop("resid_pending", None)
-            if pending is not None:
-                x += pending
             return x
-
-        for i in range(a, b):
-            module, instance, idx = mods[i]
-            params["layer_instance"] = instance
-            if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
-                x = x[..., -num:, :].contiguous()
-            x = module.prepare_for_device(x, params)
-            patched = "forward" in module.__dict__
-            if patched:
-                pending = params.pop("resid_pending", None)
-                if pending is not None:
-                    x += pending
-                if "hc_pending" in params:
-                    hc_flush(params)
-            # A block may leave its final residual add to the next block's input norm (same device)
-            nxt = mods[i + 1][0] if i + 1 < b else None
-            params["resid_defer"] = (
-                not patched and type(module) is TransformerBlock and
-                type(nxt) is TransformerBlock and nxt.device == module.device and
-                "forward" not in nxt.__dict__
-            )
-            x = module.forward(x, params)
-        return x
+        finally:
+            ctx.restore()
 
 
     def prefill_ls(
@@ -654,7 +717,13 @@ class Model_LSMixin(ABC):
     ):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
-        x = self.run_section(x, params, 0, len(self.fwd_modules), False)
+        end = len(self.fwd_modules)
+        if params.get("skip_lm_head"):
+            for i in range(end - 1, -1, -1):
+                if self.fwd_modules[i][0].caps.get("logits_output"):
+                    end = i
+                    break
+        x = self.run_section(x, params, 0, end, False)
         hc_flush(params)
         params.pop("_gr_export_next", None)
         params.pop("resid_defer", None)

@@ -46,14 +46,13 @@ import triton.language as tl
 
 from ...util.backend import ROCM
 from ...util.tensor import g_tensor_cache
-from .smem import pick_config, shared_bytes, halving_ladder, NoFittingConfig, device_capability
+from .smem import pick_config, pick_fastest_config, cached_config, shared_bytes, halving_ladder, NoFittingConfig
 from .triton_paged import combine_subtiles, _qc_load_kt, _qc_load_v, _rot_h32, _get_h32, _get_dummy_f32
 
 # Exact union-grouped QSA sparse prefill: groups G consecutive query rows so shared selected
 # blocks are loaded once from K/V cache into SRAM and masked per (query, block). 0 disables.
 _qsa_union_enable = os.environ.get("EXL3_QSA_UNION", "1") != "0"
 _QSA_UNION_MIN_R = 256
-_QSA_UNION_MAX_BM_BYTES = 64 << 20   # 64 MiB cap on transient [n_groups, nb] uint8 bitmap
 
 @triton.jit(do_not_specialize = ["R"])
 def _qsa_stage_kernel(
@@ -810,13 +809,13 @@ def qsa_sparse_attend_rows(
     paged = block_table is not None
     assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous() \
         and indices.is_contiguous() and k_scales.is_contiguous() and v_scales.is_contiguous()
-    assert not paged or (block_table.is_contiguous() and block_table.shape[0] == R)
+    assert not paged or (block_table.is_contiguous() and (block_table.ndim == 1 or block_table.shape[0] == R))
 
     splits = max(1, min(2 * _get_sms(dev) // programs, -(-K_pad // BLOCK_N), 128))
     final = splits == 1
     o = torch.empty((R, H, hd), dtype = torch.half, device = dev)
     bt_arg = block_table if paged else indices
-    npr = block_table.shape[1] if paged else 0
+    npr = (block_table.shape[1] if block_table.ndim == 2 else 0) if paged else 0
     ps = page_size if paged else 1
 
     # Triton JIT launches on the CURRENT device; with a model split across GPUs this
@@ -884,86 +883,103 @@ def qsa_sparse_attend_rows(
 # of G times while keeping exact per-(query, block) selection + causal masking.
 # ----------------------------------------------------------------------------------------------
 
-@triton.jit(do_not_specialize = ["R", "pos0", "nb", "nb_words"])
-def _qsa_union_scatter_kernel(
+@triton.jit(do_not_specialize = ["R", "pos0", "nb"])
+def _qsa_union_pack_kernel(
     pool_idx,       # (R, KP_pool) i32 selected complete pool ids, -1 padded
-    bitmap_i32,     # (n_groups, nb_words) i32 zeroed; 4 uint8 block masks packed per int32
+    keys,           # (n_groups, G * (K_sel + 1)) i32 out: (blk << 3) | j, or 0x7FFFFFFF
     R,
     pos0,           # absolute cache position of row 0
     nb,             # total blocks visible to the last row (including any incomplete tail block)
-    nb_words,       # cdiv(nb, 4)
     K_sel: tl.constexpr,    # valid columns in pool_idx (block_topk)
     KP_pool: tl.constexpr,  # row stride of pool_idx
     CR: tl.constexpr,       # compress_ratio
     G: tl.constexpr,        # query rows per group (<= 8)
     BK: tl.constexpr,
 ):
+    """Pack each group's selected block ids + query lane into a fixed-size int32 array
+    independent of context length: key = (blk << 3) | j for valid blocks, 0x7FFFFFFF otherwise."""
     g = tl.program_id(0)
     j = tl.program_id(1)
     row = g * G + j
-    if row >= R:
-        return
-    bit = 1 << j
-    bm_base = bitmap_i32 + g.to(tl.int64) * nb_words
-    p_base = pool_idx + row.to(tl.int64) * KP_pool
+    STRIDE_Q: tl.constexpr = K_sel + 1
+    L: tl.constexpr = G * STRIDE_Q
+    k_base = keys + g.to(tl.int64) * L + j * STRIDE_Q
+    SENTINEL: tl.constexpr = 0x7FFFFFFF
 
+    if row >= R:
+        for k0 in range(0, STRIDE_Q, BK):
+            ok = k0 + tl.arange(0, BK)
+            tl.store(k_base + ok, tl.full((BK,), SENTINEL, tl.int32), mask = ok < STRIDE_Q)
+        return
+
+    p_base = pool_idx + row.to(tl.int64) * KP_pool
     for k0 in range(0, K_sel, BK):
         ok = k0 + tl.arange(0, BK)
-        blk = tl.load(p_base + ok, mask = ok < K_sel, other = -1)
-        valid = (blk >= 0) & (blk < nb)
-        bc = tl.where(valid, blk, 0)
-        tl.atomic_or(bm_base + (bc >> 2), tl.where(valid, bit << ((bc & 3) * 8), 0), mask = valid)
+        in_k = ok < K_sel
+        blk = tl.load(p_base + ok, mask = in_k, other = -1)
+        valid = in_k & (blk >= 0) & (blk < nb)
+        packed = tl.where(valid, (blk << 3) | j, SENTINEL)
+        tl.store(k_base + ok, packed, mask = in_k)
 
     # Mark the incomplete tail block iff this query does not finish a complete pool
     # (matches _dsa_pool_expand_kernel: vis = pos + 1, tcount = vis % CR)
     vis = pos0 + row + 1
-    if (vis % CR) != 0:
-        tb = vis // CR
-        if tb < nb:
-            tl.atomic_or(bm_base + (tb >> 2), bit << ((tb & 3) * 8))
+    tb = vis // CR
+    has_tail = ((vis % CR) != 0) & (tb < nb)
+    tl.store(k_base + K_sel, tl.where(has_tail, (tb << 3) | j, SENTINEL))
 
 
-@triton.jit(do_not_specialize = ["nb", "nb_words", "max_u"])
-def _qsa_union_compact_kernel(
-    bitmap_i32,     # (n_groups, nb_words) i32
-    block_table,    # (num_pages,) i32 (unused when PAGED == 0)
-    union_phys,     # (n_groups, max_u) i32 physical start token of each block
-    union_blks,     # (n_groups, max_u) i32 logical block id
-    union_masks,    # (n_groups, max_u) u8 bitmask of queries in group selecting each block
-    union_len,      # (n_groups,) i32 compacted count per group
-    nb,
-    nb_words,
-    max_u,
+@triton.jit(do_not_specialize = ["max_u"])
+def _qsa_union_dedup_kernel(
+    sorted_keys,     # (n_groups, L) i32 sorted ascending: (blk << 3) | j, 0x7FFFFFFF padded
+    block_table,     # (num_pages,) i32 (unused when PAGED == 0)
+    union_phys,      # (n_groups, max_u) i32 physical start token of each block
+    union_blks,      # (n_groups, max_u) i32 logical block id (strictly ascending)
+    union_masks_i32, # (n_groups, max_u // 4) i32 zeroed; 4 uint8 bitmasks packed per int32
+    union_len,       # (n_groups,) i32 compacted count per group
+    any_blk,         # (nb,) u8 zeroed (written when MARK_ANY == 1)
+    max_u,           # multiple of 4
+    L: tl.constexpr,
     CR: tl.constexpr,
     page_size: tl.constexpr,
     PAGED: tl.constexpr,
+    MARK_ANY: tl.constexpr,
     BC: tl.constexpr,
 ):
+    """Deduplicate one group's sorted packed keys in O(L) work (independent of context length),
+    emitting strictly ascending block ids, their physical token starts, and OR-reduced query masks."""
     g = tl.program_id(0)
-    bm_base = bitmap_i32 + g.to(tl.int64) * nb_words
+    SENTINEL: tl.constexpr = 0x7FFFFFFF
+    sk_base = sorted_keys + g.to(tl.int64) * L
     up_base = union_phys + g.to(tl.int64) * max_u
     ub_base = union_blks + g.to(tl.int64) * max_u
-    um_base = union_masks + g.to(tl.int64) * max_u
+    um_base = union_masks_i32 + g.to(tl.int64) * (max_u // 4)
     out_pos = 0
-    ob = tl.arange(0, BC)
-    for b0 in range(0, nb, BC):
-        blk = b0 + ob
-        in_rng = blk < nb
-        w = tl.load(bm_base + (blk >> 2), mask = in_rng, other = 0)
-        m = ((w >> ((blk & 3) * 8)) & 0xFF).to(tl.uint8)
-        nz = in_rng & (m != 0)
-        cnt = tl.sum(nz.to(tl.int32), axis = 0)
-        if cnt > 0:
-            dst = out_pos + tl.cumsum(nz.to(tl.int32), axis = 0) - 1
-            tok0 = blk * CR
-            if PAGED:
-                phys = tl.load(block_table + tok0 // page_size, mask = nz, other = 0)
-                ptok0 = phys * page_size + tok0 % page_size
-            else:
-                ptok0 = tok0
-            tl.store(up_base + dst, ptok0, mask = nz)
-            tl.store(ub_base + dst, blk, mask = nz)
-            tl.store(um_base + dst, m, mask = nz)
+    op = tl.arange(0, BC)
+    for p0 in range(0, L, BC):
+        p = p0 + op
+        in_rng = p < L
+        key = tl.load(sk_base + p, mask = in_rng, other = SENTINEL)
+        valid = in_rng & (key != SENTINEL)
+        if tl.max(valid.to(tl.int32), axis = 0) > 0:
+            blk = key >> 3
+            bit = 1 << (key & 7)
+            prev_key = tl.load(sk_base + p - 1, mask = valid & (p > 0), other = SENTINEL)
+            is_head = valid & ((p == 0) | ((prev_key >> 3) != blk))
+            dst = out_pos + tl.cumsum(is_head.to(tl.int32), axis = 0) - 1
+            cnt = tl.sum(is_head.to(tl.int32), axis = 0)
+            if cnt > 0:
+                tok0 = blk * CR
+                if PAGED:
+                    phys = tl.load(block_table + tok0 // page_size, mask = is_head, other = 0)
+                    ptok0 = phys * page_size + tok0 % page_size
+                else:
+                    ptok0 = tok0
+                tl.store(up_base + dst, ptok0, mask = is_head)
+                tl.store(ub_base + dst, blk, mask = is_head)
+                if MARK_ANY:
+                    tl.store(any_blk + blk, tl.full((BC,), 1, tl.uint8), mask = is_head)
+            tl.atomic_or(um_base + (dst >> 2), bit << ((dst & 3) * 8), mask = valid)
             out_pos += cnt
     tl.store(union_len + g, out_pos)
 
@@ -1125,6 +1141,53 @@ def _qsa_union_attn_kernel(
         tl.store(o_base + offs_d[None, :], o_tile, mask = valid_m[:, None])
 
 
+# ---- Dequantize-once staging of a quantized cache's selected blocks (QSAIndexer._union_dequant_slabs) -------------
+# Block = compress_ratio tokens; physical block pb = page * blocks_per_page + block_in_page
+
+@triton.jit(do_not_specialize = ["n_cols", "stride", "pos0", "row0"])
+def _qsa_block_mark_kernel(
+    pool_idx,       # (rows, stride) i32 logical block ids, -1 padded
+    n_cols,         # leading columns of each row to scan
+    stride,
+    block_table,    # (pages,) i32, one sequence
+    pos0,           # absolute position of row 0
+    row0,           # first row of the launch
+    mark,           # (num_pages * BPP,) u8, set to 1 for every physical block read
+    CR: tl.constexpr,
+    BPP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Marks the blocks rows row0 + program_id read: their selected blocks and their own (tail) block."""
+    r = row0 + tl.program_id(0)
+    base = pool_idx + r.to(tl.int64) * stride
+    for c0 in range(0, n_cols, BLOCK):
+        c = c0 + tl.arange(0, BLOCK)
+        blk = tl.load(base + c, mask = c < n_cols, other = -1)
+        ok = blk >= 0
+        blk = tl.where(ok, blk, 0)
+        page = tl.load(block_table + blk // BPP, mask = ok, other = 0)
+        tl.store(mark + page.to(tl.int64) * BPP + blk % BPP, 1, mask = ok)
+    blk = (pos0 + r) // CR
+    page = tl.load(block_table + blk // BPP)
+    tl.store(mark + page.to(tl.int64) * BPP + blk % BPP, 1)
+
+
+@triton.jit(do_not_specialize = ["nb"])
+def _qsa_block_table_kernel(
+    block_table,    # (pages,) i32, one sequence
+    slot_end,       # (num_pages * BPP,) i32 inclusive count of staged blocks: pb is staged at slot_end[pb] - 1
+    table,          # (nb,) i32 out: logical block -> staged block
+    nb,
+    BPP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    blk = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = blk < nb
+    page = tl.load(block_table + blk // BPP, mask = m, other = 0)
+    s = tl.load(slot_end + page.to(tl.int64) * BPP + blk % BPP, mask = m, other = 0)
+    tl.store(table + blk, s - 1, mask = m)
+
+
 def qsa_union_eligible(
     R: int,
     pos0: int,
@@ -1137,7 +1200,7 @@ def qsa_union_eligible(
     """Whether a single-sequence QSA sparse prefill qualifies for the exact union-grouped path."""
     if not _qsa_union_enable or R < _QSA_UNION_MIN_R:
         return False
-    if cr < 2 or (cr & (cr - 1)) != 0 or cr > 32:
+    if cr < 1 or (cr & (cr - 1)) != 0 or cr > 32:
         return False
     if head_dim < 32 or (head_dim & (head_dim - 1)) != 0:
         return False
@@ -1148,10 +1211,26 @@ def qsa_union_eligible(
     if G < 2:
         return False
     nb = triton.cdiv(pos0 + R, cr)
-    n_groups = triton.cdiv(R, G)
-    if n_groups * triton.cdiv(nb, 4) * 4 > _QSA_UNION_MAX_BM_BYTES:
+    if nb >= (1 << 28):
         return False
     return True
+
+
+def qsa_union_bm(
+    device,
+    n_q_heads: int,
+    n_kv_heads: int,
+    head_dim: int,
+    cr: int,
+    k_bits: int = 0,
+    v_bits: int = 0,
+) -> int:
+    """Picked BM for (device, shape, quant), or the geometric default before the first union launch."""
+    pick_key = (n_q_heads, n_kv_heads, head_dim, cr, head_dim >= 256, k_bits, v_bits)
+    cfg = cached_config(device, "qsa_union_attn", pick_key)
+    if cfg is not None:
+        return cfg[0]
+    return 32 if (n_q_heads // n_kv_heads) <= 4 else 64
 
 
 def qsa_sparse_attend_union(
@@ -1188,104 +1267,251 @@ def qsa_sparse_attend_union(
         kv_rows = k.shape[0]
     kp_pool = pool_idx.shape[1]
     group_size = H // kvh
-    BM = 64
-    G = min(8, BM // group_size)
-    n_groups = triton.cdiv(R, G)
     nb = triton.cdiv(pos0 + R, cr)
-    nb_words = triton.cdiv(nb, 4)
-    max_u = max(1, min(nb, G * k_sel + G))
     paged = block_table is not None
     bt_arg = block_table if paged else pool_idx
     ps = page_size if paged else 1
     o = out if out is not None else torch.empty((R, H, hd), dtype = torch.half, device = dev)
 
-    bitmap = torch.zeros((n_groups, nb_words), dtype = torch.int32, device = dev)
-    union_phys = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
-    union_blks = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
-    union_masks = torch.empty((n_groups, max_u), dtype = torch.uint8, device = dev)
-    union_len = torch.empty((n_groups,), dtype = torch.int32, device = dev)
-
     is_quant = k_bits > 0 or v_bits > 0
-    # Quantized K/V take the split-head path as well (bit-identical to the full-head one). Tile order
-    # differs by architecture: gfx12 (RDNA4) needs BN=16 to avoid register spilling (78 ms -> 15 ms on
-    # R9700), gfx11 (RDNA3, 7900 XTX) is fastest at BN=64 (23-27 ms -> 10.8 ms), and CUDA (RTX 3090 /
-    # PRO 6000) regresses at BN=16 and wins cleanly at BN=32 (+37-60% over full-head).
     split_d = hd >= 256
-    if ROCM:
-        if is_quant:
-            if device_capability(dev)[0] >= 12:
-                bn_cands = [(16, 4, 1), (32, 4, 1), (64, 4, 1)]
-            else:
-                bn_cands = [(64, 4, 1), (32, 4, 1), (16, 4, 1)]
-        else:
-            bn_cands = [(64, 4, 1), (32, 4, 1)]
-    elif split_d and is_quant:
-        bn_cands = [(32, 4, 1), (64, 4, 1), (32, 4, 2), (16, 4, 1)]
-    elif split_d and device_capability(dev) == (12, 1):
-        # GB10: the narrow kv tile at 4 warps is the fastest at every context length
-        bn_cands = [(32, 4, 1), (128, 8, 1), (64, 8, 1), (64, 4, 1), (32, 4, 2)]
-    elif is_quant:
-        bn_cands = [(64, 4, 1), (32, 4, 2), (32, 4, 1), (16, 4, 1)]
-    elif split_d:
-        bn_cands = [(128, 8, 1), (64, 8, 1), (64, 4, 1), (32, 4, 2), (32, 4, 1)]
+
+    # Candidate tuples: (BM, BLOCK_BLKS, num_warps, num_stages, waves_per_eu).
+    # pick_fastest_config() filters by shared memory (automatically dropping BM=64 on sm_75
+    # Turing's 64 KB limit) and microbenchmarks all fitting configs across both BM=64 and BM=32
+    # once per (arch, limit, shape, quant). For group_size <= 4, G is already capped at 8 at
+    # BM=32 so BM=64 would only add dead zero rows; skip BM=32 when halving leaves G < 2.
+    if group_size <= 4:
+        bm_list = (32,)
+    elif 32 // group_size >= 2:
+        bm_list = (64, 32)
     else:
-        bn_cands = [(128, 8, 1), (64, 4, 2), (64, 4, 1), (32, 4, 2), (32, 4, 1)]
-    cands = [(bn // cr, nw, ns) for bn, nw, ns in bn_cands if bn >= cr and bn % cr == 0]
+        bm_list = (64,)
+
+    cands = []
+    for bm in bm_list:
+        if ROCM:
+            # ROCm/RDNA: num_stages=1 avoids 1.7x-3.5x regressions and cold-compile bloat;
+            # include num_warps=2 for compact BM=32 tiles and waves_per_eu=2 for FP16 split-D.
+            if bm == 32:
+                bn_cands = [(16, 2, 1, 0), (32, 2, 1, 0), (32, 4, 1, 0), (64, 4, 1, 0)]
+                if split_d and not is_quant:
+                    bn_cands.extend([(16, 2, 1, 2), (32, 2, 1, 2)])
+            else:
+                bn_cands = [(16, 4, 1, 0), (32, 4, 1, 0), (64, 4, 1, 0), (64, 8, 1, 0)]
+                if split_d and not is_quant:
+                    bn_cands.append((32, 4, 1, 2))
+                elif not split_d:
+                    bn_cands.append((32, 2, 1, 0))
+        else:
+            if bm == 32:
+                bn_cands = [(16, 4, 1, 0), (32, 4, 1, 0), (64, 4, 1, 0), (64, 8, 1, 0), (128, 8, 1, 0)]
+            else:
+                bn_cands = [(16, 4, 1, 0), (32, 4, 1, 0), (32, 8, 1, 0), (64, 4, 1, 0), (64, 8, 1, 0), (128, 8, 1, 0)]
+            if not split_d:
+                bn_cands.append((64, 4, 2, 0))
+        for bn, nw, ns, wpe in bn_cands:
+            if bn >= cr and bn % cr == 0:
+                cands.append((bm, bn // cr, nw, ns, wpe))
+
+    pick_key = (H, kvh, hd, cr, split_d, k_bits, v_bits)
+    base_kw = dict(
+        n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
+        scale = float(sm_scale), SPLIT_D = split_d,
+        h32 = h32, QCK = k_bits, QCV = v_bits,
+    )
+
+    def _cfg_kw(c):
+        bm, bb, nw, ns, wpe = c
+        kw = dict(BM = bm, G = min(8, bm // group_size), BLOCK_BLKS = bb, num_warps = nw, num_stages = ns)
+        if wpe > 0:
+            kw["waves_per_eu"] = wpe
+        return kw
 
     with torch.cuda.device(dev):
-        bk_sc = min(256, triton.next_power_of_2(max(k_sel, 32)))
-        _qsa_union_scatter_kernel[(n_groups, G)](
-            pool_idx, bitmap, R, pos0, nb, nb_words,
-            K_sel = k_sel, KP_pool = kp_pool, CR = cr, G = G, BK = bk_sc,
-            num_warps = 4,
-        )
-        _qsa_union_compact_kernel[(n_groups,)](
-            bitmap, bt_arg, union_phys, union_blks, union_masks, union_len,
-            nb, nb_words, max_u,
-            CR = cr, page_size = ps, PAGED = 1 if paged else 0, BC = 256,
-            num_warps = 4,
-        )
-        if stage_unique and paged:
-            # Host-backed KV bypasses GPU L2: gather only the unique CR-token blocks referenced by
-            # any query group in this chunk once into contiguous VRAM, then remap union_phys to it.
-            # union_blks keeps the original logical block ids so the tail causality check holds.
-            any_blk = (bitmap.view(torch.uint8)[:, :nb] != 0).any(dim = 0)
-            uniq_blks = torch.nonzero(any_blk).flatten().to(torch.int32)
-            u_cnt = int(uniq_blks.numel())
-            if u_cnt > 0:
-                bpp = ps // cr
-                phys_blk = block_table[uniq_blks // bpp].long() * bpp + (uniq_blks % bpp).long()
-                if is_quant:
-                    k = k.view(-1, cr, k.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k.shape[-1])
-                    v = v.view(-1, cr, v.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v.shape[-1])
-                    k_scales = k_scales.view(-1, cr, k_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k_scales.shape[-1])
-                    v_scales = v_scales.view(-1, cr, v_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v_scales.shape[-1])
+        bk_sc = min(256, triton.next_power_of_2(max(k_sel + 1, 32)))
+        mark_any = bool(stage_unique and paged)
+        built = {}
+        staged = [None]
+        probe_dummies = [None]
+        bench_state = {}
+
+        def _build_union(bm):
+            entry = built.get(bm)
+            if entry is not None:
+                return entry
+            G = min(8, bm // group_size)
+            n_groups = triton.cdiv(R, G)
+            L = G * (k_sel + 1)
+            max_u = triton.cdiv(max(1, min(nb, L)), 4) * 4
+
+            keys = torch.empty((n_groups, L), dtype = torch.int32, device = dev)
+            union_phys = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
+            union_blks = torch.empty((n_groups, max_u), dtype = torch.int32, device = dev)
+            union_masks_i32 = torch.zeros((n_groups, max_u // 4), dtype = torch.int32, device = dev)
+            union_masks = union_masks_i32.view(torch.uint8)
+            union_len = torch.empty((n_groups,), dtype = torch.int32, device = dev)
+
+            _qsa_union_pack_kernel[(n_groups, G)](
+                pool_idx, keys, R, pos0, nb,
+                K_sel = k_sel, KP_pool = kp_pool, CR = cr, G = G, BK = bk_sc,
+                num_warps = 4,
+            )
+            sorted_keys = torch.sort(keys, dim = 1).values
+            del keys
+            do_mark = mark_any and staged[0] is None
+            any_blk = torch.zeros((nb,), dtype = torch.uint8, device = dev) if do_mark else union_len
+            _qsa_union_dedup_kernel[(n_groups,)](
+                sorted_keys, bt_arg, union_phys, union_blks, union_masks_i32, union_len, any_blk,
+                max_u, L = L, CR = cr, page_size = ps, PAGED = 1 if paged else 0,
+                MARK_ANY = 1 if do_mark else 0, BC = 512,
+                num_warps = 4,
+            )
+            del sorted_keys
+            k_use, v_use, ks_use, vs_use, kv_rows_use = k, v, k_scales, v_scales, kv_rows
+            if mark_any:
+                # Host-backed KV bypasses GPU L2: gather only the unique CR-token blocks referenced by
+                # any query group in this chunk once into contiguous VRAM, then remap union_phys to it.
+                # Unique blocks are independent of BM, so a cold-start BM=64/32 bench reuses the staging.
+                if staged[0] is None:
+                    uniq_blks = torch.nonzero(any_blk).flatten().to(torch.int32)
+                    u_cnt = int(uniq_blks.numel())
+                    if u_cnt > 0:
+                        bpp = ps // cr
+                        phys_blk = block_table[uniq_blks // bpp].long() * bpp + (uniq_blks % bpp).long()
+                        if is_quant:
+                            k_s = k.view(-1, cr, k.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k.shape[-1])
+                            v_s = v.view(-1, cr, v.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v.shape[-1])
+                            ks_s = k_scales.view(-1, cr, k_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, k_scales.shape[-1])
+                            vs_s = v_scales.view(-1, cr, v_scales.shape[-1]).index_select(0, phys_blk).view(u_cnt, cr, v_scales.shape[-1])
+                        else:
+                            k_s = k.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
+                            v_s = v.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
+                            ks_s, vs_s = k_scales, v_scales
+                        remap = torch.empty((nb,), dtype = torch.int32, device = dev)
+                        remap[uniq_blks] = torch.arange(u_cnt, dtype = torch.int32, device = dev) * cr
+                        staged[0] = (k_s, v_s, ks_s, vs_s, u_cnt * cr, remap)
+                    else:
+                        staged[0] = False
+                if staged[0]:
+                    k_use, v_use, ks_use, vs_use, kv_rows_use, remap = staged[0]
+                    union_phys = remap[union_blks.clamp(0, nb - 1)]
+            attn_args = (q, k_use, v_use, union_phys, union_blks, union_masks, union_len, o,
+                         R, pos0, kv_rows_use, max_u)
+            attn_kw = dict(k_scales = ks_use, v_scales = vs_use, **base_kw)
+            entry = (G, n_groups, max_u, union_phys, union_blks, union_masks, union_len,
+                     k_use, v_use, kv_rows_use, attn_args, attn_kw)
+            built[bm] = entry
+            return entry
+
+        def _probe(c):
+            if probe_dummies[0] is None:
+                up0 = torch.empty((1, 1), dtype = torch.int32, device = dev)
+                um0 = torch.empty((1, 1), dtype = torch.uint8, device = dev)
+                ul0 = torch.empty((1,), dtype = torch.int32, device = dev)
+                probe_dummies[0] = (
+                    (q, k, v, up0, up0, um0, ul0, o, R, pos0, kv_rows, 64),
+                    dict(k_scales = k_scales, v_scales = v_scales, **base_kw),
+                )
+            p_args, p_kw = probe_dummies[0]
+            return shared_bytes(_qsa_union_attn_kernel, p_args, **_cfg_kw(c), **p_kw)
+
+        # Benchmark on a saturated grid (>= 4 CTAs/SM at the largest BM) using the SAME row
+        # replication factor across BM=64 and BM=32 so both process the exact same number of
+        # query rows when pick_fastest_config() compares them, while keeping one consistent
+        # (BM, BLOCK_N) per (shape, quant) so window and slab paths stay bit-identical.
+        G_max = min(8, max(bm_list) // group_size)
+        base_groups = triton.cdiv(R, G_max)
+        min_groups = triton.cdiv(4 * _get_sms(dev), kvh)
+        bench_rep = triton.cdiv(min_groups, base_groups) if base_groups < min_groups else 1
+
+        def _bench(c):
+            bm = c[0]
+            st = bench_state.get(bm)
+            if st is None:
+                (G, n_groups, max_u, union_phys, union_blks, union_masks, union_len,
+                 k_use, v_use, kv_rows_use, attn_args, attn_kw) = _build_union(bm)
+                if bench_rep > 1:
+                    try:
+                        pad = n_groups * G - R
+                        q_pad = torch.nn.functional.pad(q, (0, 0, 0, 0, 0, pad)) if pad else q
+                        q_b = q_pad.repeat(bench_rep, 1, 1)
+                        o_b = torch.empty_like(q_b)
+                        st = (
+                            n_groups * bench_rep,
+                            (q_b, k_use, v_use, union_phys.repeat(bench_rep, 1), union_blks.repeat(bench_rep, 1),
+                             union_masks.repeat(bench_rep, 1), union_len.repeat(bench_rep), o_b,
+                             q_b.shape[0], pos0, kv_rows_use, max_u),
+                            attn_kw,
+                        )
+                    except torch.OutOfMemoryError:
+                        st = (n_groups, attn_args, attn_kw)
                 else:
-                    k = k.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
-                    v = v.view(-1, cr, kvh, hd).index_select(0, phys_blk).view(u_cnt * cr, kvh, hd)
-                remap = torch.empty((nb,), dtype = torch.int32, device = dev)
-                remap[uniq_blks] = torch.arange(u_cnt, dtype = torch.int32, device = dev) * cr
-                union_phys = remap[union_blks.clamp(0, nb - 1)]
-                kv_rows = u_cnt * cr
-        pick_key = (H, kvh, hd, cr, G, BM, split_d, k_bits, v_bits)
-        block_blks, nw, ns = pick_config(
-            dev, "qsa_union_attn", pick_key, cands,
-            lambda c: shared_bytes(
-                _qsa_union_attn_kernel,
-                (q, k, v, union_phys, union_blks, union_masks, union_len, o,
-                 R, pos0, kv_rows, max_u),
-                n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
-                scale = float(sm_scale), G = G, BM = BM, BLOCK_BLKS = c[0], SPLIT_D = split_d,
-                k_scales = k_scales, v_scales = v_scales, h32 = h32, QCK = k_bits, QCV = v_bits,
-                num_warps = c[1], num_stages = c[2],
-            ),
-        )
-        _qsa_union_attn_kernel[(kvh, n_groups)](
-            q, k, v, union_phys, union_blks, union_masks, union_len, o,
-            R, pos0, kv_rows, max_u,
-            n_q_heads = H, n_kv_heads = kvh, head_dim = hd, CR = cr,
-            scale = float(sm_scale), G = G, BM = BM, BLOCK_BLKS = block_blks, SPLIT_D = split_d,
-            k_scales = k_scales, v_scales = v_scales, h32 = h32, QCK = k_bits, QCV = v_bits,
-            num_warps = nw, num_stages = ns,
-        )
+                    st = (n_groups, attn_args, attn_kw)
+                bench_state[bm] = st
+            bg, bargs, bkw = st
+            _qsa_union_attn_kernel[(kvh, bg)](*bargs, **_cfg_kw(c), **bkw)
+
+        best_cfg = pick_fastest_config(dev, "qsa_union_attn", pick_key, cands, _probe, _bench)
+        bench_state.clear()
+        probe_dummies[0] = None
+        _, n_groups, _, _, _, _, _, _, _, _, attn_args, attn_kw = _build_union(best_cfg[0])
+        _qsa_union_attn_kernel[(kvh, n_groups)](*attn_args, **_cfg_kw(best_cfg), **attn_kw)
     return o
+
+
+@triton.jit(do_not_specialize = ["R"])
+def _dsa_layernorm_kernel(
+    x_ptr,               # (R, D) fp16
+    w_ptr,               # (D,) fp16
+    b_ptr,               # (D,) fp16 (dead when HAS_BIAS == 0)
+    y_ptr,               # (R, D) fp16
+    R,
+    eps: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+):
+    """FP32 LayerNorm for DSAIndexer (q_input_norm and k_norm) inside BC_Attention graphs.
+    One program per row; loops over D in BLOCK_D chunks when D > BLOCK_D so arbitrary hidden
+    sizes (including non-power-of-two widths like 3072) are supported."""
+    row = tl.program_id(0)
+    base = row.to(tl.int64) * D
+    if D <= BLOCK_D:
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x = tl.load(x_ptr + base + offs, mask = mask, other = 0.0).to(tl.float32)
+        mean = tl.sum(x, axis = 0) / D
+        xc = tl.where(mask, x - mean, 0.0)
+        var = tl.sum(xc * xc, axis = 0) / D
+        xn = xc * tl.rsqrt(var + eps)
+        w = tl.load(w_ptr + offs, mask = mask, other = 0.0).to(tl.float32)
+        y = xn * w
+        if HAS_BIAS:
+            y = y + tl.load(b_ptr + offs, mask = mask, other = 0.0).to(tl.float32)
+        tl.store(y_ptr + base + offs, y.to(tl.float16), mask = mask)
+    else:
+        acc_sum = 0.0
+        for d0 in range(0, D, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            mask = offs < D
+            x = tl.load(x_ptr + base + offs, mask = mask, other = 0.0).to(tl.float32)
+            acc_sum += tl.sum(x, axis = 0)
+        mean = acc_sum / D
+        acc_var = 0.0
+        for d0 in range(0, D, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            mask = offs < D
+            x = tl.load(x_ptr + base + offs, mask = mask, other = 0.0).to(tl.float32)
+            xc = tl.where(mask, x - mean, 0.0)
+            acc_var += tl.sum(xc * xc, axis = 0)
+        inv_std = tl.rsqrt(acc_var / D + eps)
+        for d0 in range(0, D, BLOCK_D):
+            offs = d0 + tl.arange(0, BLOCK_D)
+            mask = offs < D
+            x = tl.load(x_ptr + base + offs, mask = mask, other = 0.0).to(tl.float32)
+            w = tl.load(w_ptr + offs, mask = mask, other = 0.0).to(tl.float32)
+            y = (x - mean) * inv_std * w
+            if HAS_BIAS:
+                y = y + tl.load(b_ptr + offs, mask = mask, other = 0.0).to(tl.float32)
+            tl.store(y_ptr + base + offs, y.to(tl.float16), mask = mask)

@@ -38,6 +38,18 @@ import traceback
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+
+def prefill_weight_state(bsm):
+    """The placement weight as the capture records it: None when the switch is off, upstream's
+    behaviour. Since the 1.7.6 merge that is the variable unset (hist_prefill_weight_set() False), and
+    a weight of 1 counts the prompts' selections (upstream up to 1.7.4), so it is a switch on; a fork
+    without hist_prefill_weight_set (up to 1.7.4) defaulted to 1, upstream's behaviour then"""
+    is_set = getattr(bsm, "hist_prefill_weight_set", None)
+    w = bsm.hist_prefill_weight()
+    if is_set is not None:
+        return w if is_set() else None
+    return None if w == 1.0 else w
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exact_check as EC      # noqa: E402  (standard library only)
 
@@ -1116,7 +1128,7 @@ class Child:
         except Exception:
             pass
         if hasattr(self.bsm, "hist_prefill_weight"):
-            state["hist_prefill_weight"] = self.bsm.hist_prefill_weight()
+            state["hist_prefill_weight"] = prefill_weight_state(self.bsm)
         if hasattr(c.cache, "qsa_raw_tail"):
             state["qsa_raw_tail"] = c.cache.qsa_raw_tail
         if gen.disk_page_cache is not None:

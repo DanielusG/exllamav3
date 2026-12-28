@@ -1207,6 +1207,14 @@ class CustomSampler(Sampler):
         self.window_head = (head, fused_tail) if fused_tail is not None else None
         self.window_sampling = all(type(s) in WINDOW_STEPS for s in simplified) and \
             (not self.window_past_ids or self.window_head is not None)
+        self.is_greedy = (
+            type(self).forward is CustomSampler.forward
+            and len(self.steps) == 1
+            and (
+                type(self.steps[0]) is SS_Argmax
+                or (type(self.steps[0]) is SS_Fused and self.steps[0].mode == SS_Fused.MODE_GREEDY)
+            )
+        )
 
 
     @override

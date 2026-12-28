@@ -244,6 +244,10 @@ class QSAPlanes:
         self.compress_ratio = idx.compress_ratio
         assert PAGE_SIZE % self.compress_ratio == 0
         num_pages = max_num_tokens // PAGE_SIZE
+        # Fork: an indexer that does not compress (DSAIndexer, compress_ratio 1: NemoChonk) keeps no raw plane
+        # of its own (raw_k is the pooled plane), so the ring has nothing to replace: the layer goes without it
+        if self.compress_ratio == 1:
+            raw_tail = 0
         self.raw_tail = raw_tail
         if raw_tail and raw_tail_max_rows(raw_tail, self.compress_ratio) < RAW_TAIL_GRAPH_ROWS:
             raise ValueError(
@@ -274,20 +278,30 @@ class QSAPlanes:
         self.free()
         try:
             if self.sysmem:
-                specs = self._kv_sysmem_specs() + [(self.raw_k_shape, torch.half)]
+                specs = self._kv_sysmem_specs()
+                if self.compress_ratio > 1:
+                    specs = specs + [(self.raw_k_shape, torch.half)]
                 self._arena, self._host_slices, views = alloc_sysmem_views(
                     specs, device, what = f"QSA sysmem KV cache (layer {getattr(self.attention, 'layer_idx', '?')})",
                 )
                 self.device = device
-                kv_views = views[:-1]
+                if self.compress_ratio > 1:
+                    kv_views = views[:-1]
+                    self.raw_k = views[-1]
+                else:
+                    kv_views = views
                 self._set_kv_sysmem_views(kv_views)
-                self.raw_k = views[-1]
                 if self.hot_tokens > 0 and kv_views:
                     self.hot = QSAHotCache(kv_views, self.hot_tokens // self.compress_ratio, self.compress_ratio)
+                self.pooled = torch.zeros(self.pooled_shape, dtype = torch.half, device = device)
+                if self.compress_ratio == 1:
+                    self.raw_k = self.pooled
             else:
                 super().alloc(device)
-                self.raw_k = torch.zeros(self.raw_k_shape, dtype = torch.half, device = device)
-            self.pooled = torch.zeros(self.pooled_shape, dtype = torch.half, device = device)
+                self.pooled = torch.zeros(self.pooled_shape, dtype = torch.half, device = device)
+                self.raw_k = self.pooled if self.compress_ratio == 1 else torch.zeros(
+                    self.raw_k_shape, dtype = torch.half, device = device
+                )
         except BaseException:
             self.free()
             raise
@@ -327,7 +341,7 @@ class QSAPlanes:
             # the ring is sized for (check_raw_tail), and not after a defragmentation (the ring
             # does not move with its page)
             self.raw_k[to_page].copy_(source.raw_k[from_page], non_blocking = True)
-        else:
+        elif self.raw_k is not self.pooled:
             self.raw_k[to_page, :num_tokens].copy_(source.raw_k[from_page, :num_tokens], non_blocking = True)
         nb = (num_tokens + self.compress_ratio - 1) // self.compress_ratio
         self.pooled[to_page, :nb].copy_(source.pooled[from_page, :nb], non_blocking = True)
@@ -343,10 +357,16 @@ class QSAPlanes:
                 self.hot.invalidate_pages(pages)
 
     @override
+    def copy_align(self) -> int:
+        # raw_k is not archived, so a copied page can only be continued from a block boundary
+        return self.compress_ratio
+
+    @override
     def get_tensors(self):
-        if self.raw_tail:
-            return super().get_tensors() + [self.pooled]
-        return super().get_tensors() + [self.raw_k, self.pooled]
+        # (no raw plane in a ring's place, fork; nor with an indexer that does not compress, whose raw_k is the
+        # pooled plane)
+        planes = [self.pooled] if (self.raw_tail or self.raw_k is self.pooled) else [self.raw_k, self.pooled]
+        return super().get_tensors() + planes
 
     @override
     def get_archive_tensors(self):
@@ -367,8 +387,8 @@ class QSAPlanes:
                 ) if self.hot_tokens > 0 and self._kv_sysmem_specs() else 0
             )
             return pooled + hot_vram
-        return super().storage_size() + \
-            int(np.prod(self.raw_k_shape) * torch.half.itemsize) + pooled
+        raw = 0 if self.compress_ratio == 1 else int(np.prod(self.raw_k_shape) * torch.half.itemsize)
+        return super().storage_size() + raw + pooled
 
     def raw_tail_saved_bytes(self) -> int:
         """VRAM the ring saves against the full raw plane (0 without it, and with the planes offloaded to host

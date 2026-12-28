@@ -732,7 +732,11 @@ def test_a_write_under_way_is_left_and_the_release_waits_for_it(tmp_path):
         assert not pooled(stash["target"]["layer.0"]), "buffers back in the pool while the writer reads them"
         go.set()
         disk.flush()
-        assert pooled(stash["target"]["layer.0"]) and not disk._deferred_release
+        # (1.7.6, 819570df: the writer thread parks the release for the generator's thread, which drains it at the
+        # next checkpoint write or read, at the queue's drain or at close)
+        assert not pooled(stash["target"]["layer.0"]) and not disk._deferred_release
+        disk.drain_deferred_releases()
+        assert pooled(stash["target"]["layer.0"])
         # the file is what the stash held (nothing reused its buffers while it was written)
         back = disk.read_state(key("a", 19))
         assert back["position"] == 5120 and torch.equal(back["target"]["layer.0"], torch.full((4,), 5120.0))

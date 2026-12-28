@@ -6,6 +6,7 @@ from ..model.config import Config
 from ..util.rope import RopeSettings, RoPE
 from ..util.tensor import get_for_device, to2
 from . import Module, Linear, RMSNorm
+from .linear import has_runtime_lora, lora_epoch
 from .layernorm import LayerNorm
 from ..model.model_tp_alloc import TPAllocation
 from .attention_fn.mla_triton import (
@@ -232,6 +233,9 @@ class MLAttention(Module):
         self.idx_wk = None
         self.idx_k_norm = None
         self.idx_weights = None
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_any = False
 
         # A layer of a drafter that shares its target's K/V reads and writes the target's cache layer at
         # this index (through the target's Cache, which the caller passes) and owns none
@@ -542,6 +546,15 @@ class MLAttention(Module):
         self.dispatch_cache = {}
 
 
+    def _lora_refresh(self):
+        # Runtime LoRA on any projection the decode graph binds, recomputed on lora_epoch
+        self._lora_epoch = lora_epoch.value
+        self._lora_any = has_runtime_lora(
+            self.q_proj, self.q_a_proj, self.kv_a_proj_with_mqa, self.o_proj,
+            self.idx_wq_b, self.idx_wk, self.idx_weights,
+            self.head_gate, self.out_gate,
+        )
+
     @override
     def forward(
         self,
@@ -555,6 +568,9 @@ class MLAttention(Module):
             if self.tp_reduce:
                 self.tp_collect(params["backend"], x, False)
             return to2(x, out_dtype, self.out_dtype)
+
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
 
         bsz, seqlen, _ = x.shape
         # The gates act per head, so they need every head on this device. Under TP the layer runs whole on one rank
@@ -993,7 +1009,7 @@ class MLAttention(Module):
     def _attend(self, x, bsz, seqlen, params, ckv_cache, kpe_cache, block_table, cache_seqlens,
                 append, qc = None, host_seqlens = None, idx_layer = None,
                 pos_override = None, pre_dsa_indices = None, sub_chunked = False,
-                out_sel_sink = None, ring = None):
+                out_sel_sink = None, ring = None, stage_host: bool = False):
         """Projections, absorption, attention and o_proj, shared by the cached and cache-less
         paths. `append` writes the new latent/rope rows into the supplied page tensors.
         `idx_layer` is the cache layer holding the paged indexer-key plane (full-indexer layers
@@ -1099,6 +1115,7 @@ class MLAttention(Module):
         # A selection the graph path already made for this step (it declined after the module
         # had updated the indexer planes) is taken as it is
         pre = params.pop("mla_selection", None)
+        params.pop("mla_shared_history", None)
         k_len = 0
         if pre is not None:
             indices, k_len = pre
@@ -1126,6 +1143,7 @@ class MLAttention(Module):
             o_lat = self._attend_sparse(
                 q_lat, q_pe, bsz, seqlen, params, ckv_cache, kpe_cache, block_table, indices, qc,
                 pool_len = max(host_seqlens) + seqlen, k_len = k_len,
+                stage_host = stage_host,
             )
             del q_lat, q_pe
             o = mla_unfold(o_lat, self.w_uv_flat, self.v_head_dim)
@@ -1135,6 +1153,24 @@ class MLAttention(Module):
 
         if use_mha:
             return self._mha_form(q, q_pe, ckv_cache, kpe_cache, block_table, host_seqlens, bsz, seqlen, qc, params)
+
+        if stage_host and seqlen > 1:
+            # Dense absorbed sysmem path with multiple query rows: stage active pages once in VRAM
+            # so split/tiled attention kernels do not re-read pinned host memory over PCIe
+            if host_seqlens is None:
+                host_seqlens = _host_seqlens(params, cache_seqlens)
+            page_size = ckv_cache.shape[1]
+            max_pages = max(1, (max(host_seqlens) + seqlen + page_size - 1) // page_size)
+            bt_act = block_table[:, :max_pages]
+            uniq_p, inv = torch.unique(bt_act.reshape(-1), return_inverse = True)
+            uniq_p_l = uniq_p.clamp_min(0).long()
+            ckv_cache = ckv_cache.index_select(0, uniq_p_l)
+            if self.qk_rope_head_dim > 0:
+                kpe_cache = kpe_cache.index_select(0, uniq_p_l)
+            if qc is not None:
+                qc = (qc[0].index_select(0, uniq_p_l), qc[1])
+            block_table = torch.zeros_like(block_table)
+            block_table[:, :max_pages] = inv.view_as(bt_act)
 
         kernel = mla_attn_triton_decode if seqlen <= MAX_DECODE_QLEN else mla_attn_triton_prefill
         extra = {}
@@ -1311,7 +1347,8 @@ class MLAttention(Module):
 
 
     def _attend_sparse(self, q_lat, q_pe, bsz, seqlen, params, ckv_cache, kpe_cache,
-                       block_table, indices, qc, pool_len = 0, k_len = 0):
+                       block_table, indices, qc, pool_len = 0, k_len = 0,
+                       stage_host: bool = False):
         """Gathered attention over the top-k selected latent rows, returning the head-major latent
         output (H, R, D_c) for the caller's unfold (V3.2-on-MLA form of
         dsa_attn: no window, no sinks, V is the latent). The chunk's own rows are already in
@@ -1340,6 +1377,7 @@ class MLAttention(Module):
             qc = qc,   # packed latent pages read online (scales, bits), or staged for prefill
             pool_len = pool_len,   # entries the selection can reference (context, not pool)
             sinks = self.sinks,
+            stage_host = stage_host,
         )
         return o_lat
 
@@ -1361,7 +1399,7 @@ class MLAttention(Module):
             return self.decode_ring(x, bsz, seqlen, params, cache_seqlens)
 
         if self.has_split_cache:
-            cache = self.tp_cache_lookup[cache]
+            cache = self.tp_cache_lookup[cache][params.get("layer_instance") or 0]
 
         layer_idx = self.layer_idx if self.cache_layer_idx is None else self.cache_layer_idx
         layer = cache if not hasattr(cache, "layers") else \
@@ -1372,7 +1410,8 @@ class MLAttention(Module):
         # including per-step declines (missing shared selection)
         if (
             seqlen <= MAX_DECODE_QLEN and bsz <= _bc_max_bsz and
-            params.get("causal", True) and params.get("inv_freq") is None
+            params.get("causal", True) and params.get("inv_freq") is None and
+            not (self._lora_any and params.get("use_lora", True))
         ):
             y = self.bc_mla_step(x, params, layer, block_table, cache_seqlens)
             if y is not None:
@@ -1458,6 +1497,7 @@ class MLAttention(Module):
                     pre_dsa_indices = pre_dsa_sub,
                     sub_chunked = True,
                     out_sel_sink = sel_sink,
+                    stage_host = bool(getattr(layer, "sysmem", False)),
                 )
                 if out is None:
                     out = torch.empty((bsz, seqlen, o_sub.shape[-1]), dtype = o_sub.dtype, device = o_sub.device)
@@ -1510,6 +1550,7 @@ class MLAttention(Module):
             qc = qc,
             host_seqlens = host_seqlens,
             idx_layer = layer if self.idx_plane_dim else None,
+            stage_host = bool(getattr(layer, "sysmem", False)),
         )
 
 
@@ -1517,6 +1558,8 @@ class MLAttention(Module):
         """Graph-captured decode block, or None when the module/cache-layer pair is not
         supported (caller falls back to the dispatch path). `selection` overrides the module's
         own (window rings)."""
+        if self._lora_any and params.get("use_lora", True):
+            return None
         key = ("bcm", id(layer))
         bcm = self.dispatch_cache.get(key)
         if bcm is None:
@@ -1554,6 +1597,7 @@ class MLAttention(Module):
         y = bcm.step(x, params, cache_seqlens, block_table, position, positions, position_ids)
         if y is not None or selection is not None:
             params.pop("mla_selection", None)
+            params.pop("mla_shared_history", None)
         return y
 
 
@@ -1563,7 +1607,7 @@ class MLAttention(Module):
         assert rsg is not None and len(rsg) == bsz, \
             "MLAttention: a window-ring layer attends over a cache through the recurrent states of its rows"
         if rsg[0].exported:
-            rsl = self.tp_recurrent_lookup[rsg[0].cache]
+            rsl = self.tp_recurrent_lookup[rsg[0].cache][params.get("layer_instance") or 0]
         else:
             rsl = rsg[0].cache.get_recurrent_layer((self.layer_idx, params.get("layer_instance") or 0))
         host_seqlens = _host_seqlens(params, cache_seqlens)
@@ -1574,7 +1618,8 @@ class MLAttention(Module):
         moved = False
         if (
             seqlen <= MAX_DECODE_QLEN and bsz <= _bc_max_bsz and
-            params.get("causal", True) and params.get("inv_freq") is None
+            params.get("causal", True) and params.get("inv_freq") is None and
+            not (self._lora_any and params.get("use_lora", True))
         ):
             # A decode step always fits the ring in one piece
             _, _, drops, keeps, ring_seqlens, sel = pieces[0]
@@ -1794,13 +1839,16 @@ class MLAttention(Module):
         bcm = self.dispatch_cache.get(key)
         if bcm is None:
             from .attention_fn.bc_mla import build_bc_mla
-            bcm = build_bc_mla(self, layer)
+            bcm = build_bc_mla(self, layer) if _bc_mla_enable else None
         if bcm:
-            from .attention_fn.bc_attn import MAX_BSZ
+            from .attention_fn.bc_attn import MAX_BSZ, BCKernelTooLarge
             regimes = (1,) if bcm.gathered else (0, 1) if self.indexer_mode is not None else (0,)
-            for b, q in ((1, 1), (MAX_BSZ, MAX_DECODE_QLEN)):
-                for rg in regimes:
-                    bcm._configure(b, q, rg)
+            try:
+                for b, q in ((1, 1), (MAX_BSZ, MAX_DECODE_QLEN)):
+                    for rg in regimes:
+                        bcm._configure(b, q, rg)
+            except BCKernelTooLarge:
+                self.dispatch_cache[key] = False
 
 
     def autosplit_extra_measure(self, params):
@@ -1994,14 +2042,14 @@ class MLAttention(Module):
                 for cl in cache_layers:
                     cli = cl["cls"](None, module, **cl["args"])
                     module.cache_layers.append(cli)
-                    module.tp_cache_lookup[cl["args"]["cache_id"]] = cli
+                    module.tp_cache_lookup.setdefault(cl["args"]["cache_id"], []).append(cli)
             recurrent_layers = exported.get("recurrent_layers", ())
             if len(recurrent_layers):
                 module.has_split_cache = True
                 for rl in recurrent_layers:
                     rli = rl["cls"](module, **rl["args"])
                     module.recurrent_layers.append(rli)
-                    module.tp_recurrent_lookup[rl["args"]["cache_id"]] = rli
+                    module.tp_recurrent_lookup.setdefault(rl["args"]["cache_id"], []).append(rli)
 
         if not kwargs.get("skip_reduction"):
             module.tp_reduce = True

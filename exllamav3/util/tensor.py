@@ -3,12 +3,11 @@ import os
 import threading
 import torch
 from .device_copy import host_to_device, to_device
-from .lane import current_lane, _tls as _lane_tls
+from .lane import current_lane
 
 # Fork: the decode step's host fast path (EXL3_HOST_FASTPATH=1, off by default; FORK.md), read once
-# at import. GTensorCache.get_bucketed keeps the key it builds for a (device, size, dtype, tag,
-# lane) instead of formatting it again at every call, and counts the entries it makes or drops
-# (fast_gen) so that a caller keeping views of its workspaces knows when to take them again
+# at import. GTensorCache counts the entries get() makes or drop_all drops (fast_gen) so that a
+# caller keeping views of its workspaces knows when to take them again
 HOST_FASTPATH = os.environ.get("EXL3_HOST_FASTPATH", "0") not in ("", "0")
 
 class SeqTensor:
@@ -205,7 +204,7 @@ def save_tensor_image(
     t: torch.Tensor,
     path: str,
 ):
-    import matplotlib.cm as cm
+    import matplotlib
     from PIL import Image
 
     t = t.detach().to("cpu", copy = True).float()
@@ -217,7 +216,7 @@ def save_tensor_image(
     t -= lo
     t /= (hi - lo + 1e-8)
 
-    rgba = cm.get_cmap("berlin")(t.numpy())
+    rgba = matplotlib.colormaps["berlin"](t.numpy())
     rgb8 = (rgba[..., :3] * 255).astype("uint8")
     im = Image.fromarray(rgb8)
     im.save(path)
@@ -239,103 +238,79 @@ class GTensorCache:
         self.cache = {}
         self.gen = 0
         if HOST_FASTPATH:
-            # make_key's string per (device, backing numel, dtype, tag, lane) of get_bucketed;
-            # fast_gen moves whenever an entry is made or the cache is emptied. fast_views: what a
-            # decode site keeps of its workspaces (views of entries of this cache, under keys of
-            # the site's own), each stored with the fast_gen it was taken at and valid while that
-            # is still the count: entries are only ever added, and drop_all empties both
-            self.fast_keys = {}
+            # fast_gen moves whenever get() makes an entry or the cache is emptied. fast_views: what a
+            # decode site keeps of its workspaces (views of get() entries of this cache, under
+            # keys of the site's own), each stored with the fast_gen it was taken at and valid while
+            # that is still the count: get() entries are only ever added (get_scratch's grow in place,
+            # but no kept view is taken of them), and drop_all empties both. (Since 1.7.6 the keys are
+            # tuples, so get() has nothing left to format: the fast path's own get and get_bucketed,
+            # which kept a formatted key per call shape, are gone)
             self.fast_views = {}
             self.fast_gen = 0
             self._fast_lock = threading.Lock()
 
     def make_key(self, device, shape, dtype, x):
-        device = torch.device(device)
-        # A workspace is safe to share between two uses because the first one's kernels are
-        # done with it, in stream order, before the second one's start. That holds for one
-        # thread's passes only: a thread issuing beside another keeps its own set (util/lane.py)
+        """The cache key of a workspace: upstream's (device, shape, dtype, tag) tuple, and the lane (fork).
+        A workspace is safe to share between two uses because the first one's kernels are done with it, in
+        stream order, before the second one's start. That holds for one thread's passes only: a thread
+        issuing beside another (util/lane.py) keeps its own set, under the key with its lane appended. On
+        lane 0, the only one there is with every fork switch off, the key is upstream's"""
+        if type(device) is not torch.device:
+            device = torch.device(device)
+        tshape = shape if type(shape) is tuple else tuple(shape)
         lane = current_lane()
         if lane:
-            return f"{device}/{str(shape)}/{str(dtype)}/{x}/lane{lane}"
-        return f"{device}/{str(shape)}/{str(dtype)}/{x}"
+            return (device, tshape, dtype, x, lane)
+        return (device, tshape, dtype, x)
 
     def get(self, device, shape, dtype, x = ""):
         key = self.make_key(device, shape, dtype, x)
-        if key not in self.cache:
-            refc, v = (0, torch.empty(shape, dtype = dtype, device = device))
-        else:
-            refc, v = self.cache[key]
-        self.cache[key] = (refc + 1, v)
-        return v
-
-    def get_bucketed(self, device, numel, dtype, x = ""):
-        """Flat backing rounded up to the next power of two, sliced to numel. For workspaces
-        whose size is parameterized by a runtime shape (batch size, query length, split
-        count): nearby sizes share one kept entry instead of ratcheting a new allocation per
-        distinct size, and the total kept per tag is bounded by 2x the largest use."""
-        nb = 1 << max(numel - 1, 0).bit_length()
-        return self.get(device, (nb,), dtype, x)[:numel]
-
-    if HOST_FASTPATH:
-
-        def get(self, device, shape, dtype, x = ""):
-            key = self.make_key(device, shape, dtype, x)
-            made = key not in self.cache
-            if made:
-                refc, v = (0, torch.empty(shape, dtype = dtype, device = device))
-            else:
-                refc, v = self.cache[key]
-            self.cache[key] = (refc + 1, v)
-            if made:
+        entry = self.cache.get(key)
+        if entry is None:
+            v = torch.empty(key[1], dtype = dtype, device = key[0])
+            self.cache[key] = (1, v)
+            if HOST_FASTPATH:
                 # After the entry is in place: a view taken against the old count is retaken
                 with self._fast_lock:
                     self.fast_gen += 1
             return v
+        refc, v = entry
+        self.cache[key] = (refc + 1, v)
+        return v
 
-        def get_bucketed(self, device, numel, dtype, x = ""):
-            """get_bucketed with the key kept: the same entry, its count and the same slice as
-            the plain lookup. The key of a (device, size, dtype, tag, lane) is what make_key
-            formats for it, kept only when the device is a torch.device or a str, the dtype a
-            torch.dtype and the tag a str: then two of these tuples that compare equal format
-            the same key (a torch.device is never equal to a str or an int, a dtype only to
-            itself). Anything else goes the plain way every time. The lane is read off the
-            thread-local as current_lane() does (util/lane.py, with the same switch)."""
-            nb = 1 << max(numel - 1, 0).bit_length()
-            mk = (device, nb, dtype, x, _lane_tls.__dict__.get("lane", 0))
-            try:
-                key = self.fast_keys.get(mk)
-            except TypeError:
-                # Something unhashable in the call (never in the library's own)
-                return self.get(device, (nb,), dtype, x)[:numel]
-            if key is None:
-                if not (type(x) is str and type(dtype) is torch.dtype and
-                        (type(device) is torch.device or type(device) is str)):
-                    return self.get(device, (nb,), dtype, x)[:numel]
-                key = self.fast_keys[mk] = self.make_key(device, (nb,), dtype, x)
-            ent = self.cache.get(key)
-            if ent is None:
-                return self.get(device, (nb,), dtype, x)[:numel]
-            self.cache[key] = (ent[0] + 1, ent[1])
-            return ent[1][:numel]
+    def get_bucketed(self, device, numel, dtype, x = ""):
+        """Fork (the host fast path's kept views, util/lane.py): flat backing rounded up to the next power of
+        two, sliced to numel, kept under get()'s key, so per lane. For workspaces whose size is parameterized
+        by a runtime shape (batch size, query length, split count): nearby sizes share one kept entry instead
+        of ratcheting a new allocation per distinct size. Upstream 1.7.6 dropped it for get_scratch(), and
+        since the 1.7.6 merge the fork's fast paths take upstream's own fixed-capacity get() entries: no
+        library code calls it any more, it stays for the fork's tests and experiments/host_fastpath_bench.py"""
+        nb = 1 << max(numel - 1, 0).bit_length()
+        return self.get(device, (nb,), dtype, x)[:numel]
 
     def get_scratch(self, device, numel, dtype, x, rows: int, static_rows: int | None = None):
         """Flat workspace of numel elements for one call processing `rows` rows. Decode-class calls (rows up to
-        static_rows, default SCRATCH_STATIC_ROWS) take a kept bucketed backing (get_bucketed); larger calls allocate
-        through the caching allocator, rounded up to a power of two so the freed block is reused across chunk sizes
-        and context lengths instead of one segment being cached per size. Must not be used for buffers a CUDA graph
-        captures (those have to stay static at any size)"""
+        static_rows, default SCRATCH_STATIC_ROWS) reuse a single kept backing per (device, dtype, tag), growing
+        it in place if a larger decode call arrives; larger calls allocate transiently through the caching
+        allocator (rounded up to a power of two so freed blocks reuse across chunk sizes). Must not be used for
+        buffers a CUDA graph captures (those allocate at fixed max capacity via get())."""
+        if type(device) is not torch.device:
+            device = torch.device(device)
         if rows <= (self.SCRATCH_STATIC_ROWS if static_rows is None else static_rows):
-            return self.get_bucketed(device, numel, dtype, x)
-        nb = 1 << max(numel - 1, 0).bit_length()
+            # (fork: per lane, as get()'s keys, util/lane.py; lane 0's key is upstream's)
+            lane = current_lane()
+            key = (device, None, dtype, x, lane) if lane else (device, None, dtype, x)
+            entry = self.cache.get(key)
+            if entry is not None:
+                refc, v = entry
+                if v.numel() >= numel:
+                    self.cache[key] = (refc + 1, v)
+                    return v[:numel]
+            v = torch.empty((numel,), dtype = dtype, device = device)
+            self.cache[key] = (1, v)
+            return v
+        nb = 1 << (numel - 1).bit_length() if numel > 1 else 1
         return torch.empty((nb,), dtype = dtype, device = device)[:numel]
-
-    # def drop(self, device, shape, dtype, x = ""):
-    #     key = self.make_key(device, shape, dtype, x)
-    #     refc, v = self.cache[key]
-    #     if refc == 1:
-    #         del self.cache[key]
-    #     else:
-    #         self.cache[key] = (refc - 1, v)
 
     def drop_all(self):
         self.cache.clear()

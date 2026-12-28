@@ -35,10 +35,12 @@ ROWS = 32       # the host's stream_min_rows (EXL3_MOE_STREAM_MIN_ROWS, 32 by de
 
 
 def moe_split_map(sel, smap, hist, sel_cpu, first):
-    # routing.cu: moe_split_map_kernel (one count per selection, in place translate)
+    # routing.cu: moe_split_map_kernel (one count per selection, in place translate; no histogram, no count:
+    # 1.7.5, c9478145)
     for i in range(sel.numel()):
         r = int(sel[i])
-        hist[r] += 1.0
+        if hist is not None:
+            hist[r] += 1.0
         p = int(smap[r])
         sel_cpu[i] = p - first if p >= first else -1
         sel[i] = p
@@ -217,10 +219,27 @@ def _policy(monkeypatch):
 # --------------------------------------------------------------------------------------------
 
 def test_the_weight_defaults_to_upstream_s(monkeypatch):
-    assert MOD.hist_prefill_weight() == 1.0
-    for said, weight in (("0", 0.0), ("0.004", 0.004), ("3", 3.0), ("-1", 0.0), ("nonsense", 1.0), ("1.0", 1.0)):
+    # (since 1.7.5 upstream does not count prefill-size selections, c9478145: no weight given is that)
+    monkeypatch.delenv("EXL3_MOE_HIST_PREFILL_WEIGHT", raising = False)
+    assert MOD.hist_prefill_weight() == 0.0 and not MOD.hist_prefill_weight_set()
+    for said, weight, given in (("0", 0.0, True), ("0.004", 0.004, True), ("3", 3.0, True), ("-1", 0.0, True),
+                                ("nonsense", 0.0, False), ("", 0.0, False), ("1.0", 1.0, True)):
         monkeypatch.setenv("EXL3_MOE_HIST_PREFILL_WEIGHT", said)
-        assert MOD.hist_prefill_weight() == weight
+        assert MOD.hist_prefill_weight() == weight and MOD.hist_prefill_weight_set() == given
+
+
+def test_without_a_weight_a_prompt_counts_nothing_as_upstream_s(monkeypatch):
+    # (upstream 1.7.5, c9478145: prefill chunks translate through the placement map without counting)
+    for said in (None, "", "nonsense"):
+        if said is None:
+            monkeypatch.delenv("EXL3_MOE_HIST_PREFILL_WEIGHT", raising = False)
+        else:
+            monkeypatch.setenv("EXL3_MOE_HIST_PREFILL_WEIGHT", said)
+        m = Layer()
+        submit(m, ROWS, 6, 6)
+        submit(m, 1, 5, 0)
+        assert hist(m) == [1, 0, 0, 0, 0, 1, 0, 0]
+        assert m._split_hist_pf is None
 
 
 # --------------------------------------------------------------------------------------------
@@ -275,11 +294,9 @@ def test_the_threshold_is_the_host_s_own(monkeypatch):
 
 
 def test_with_the_weight_at_one_a_prompt_counts_as_upstream_s(monkeypatch):
-    for said in (None, "1", "1.0", "nonsense"):
-        if said is None:
-            monkeypatch.delenv("EXL3_MOE_HIST_PREFILL_WEIGHT", raising = False)
-        else:
-            monkeypatch.setenv("EXL3_MOE_HIST_PREFILL_WEIGHT", said)
+    # (as upstream's before 1.7.5)
+    for said in ("1", "1.0"):
+        monkeypatch.setenv("EXL3_MOE_HIST_PREFILL_WEIGHT", said)
         m = Layer()
         submit(m, ROWS, 6, 6)
         submit(m, 1, 5, 0)
@@ -293,6 +310,10 @@ def test_the_weight_in_force_at_each_batch_decides(monkeypatch):
     # The weight may be set after the load (a server's flags): a batch counts by the weight of
     # its moment, and the fold by the weight of the sweep's
     m = Layer()
+    monkeypatch.delenv("EXL3_MOE_HIST_PREFILL_WEIGHT", raising = False)
+    submit(m, ROWS, 3, 3)
+    assert m._split_hist_pf is None and hist(m)[3] == 0                 # no weight given: not counted
+    monkeypatch.setenv("EXL3_MOE_HIST_PREFILL_WEIGHT", "1")
     submit(m, ROWS, 6, 6)
     assert m._split_hist_pf is None and hist(m)[6] == 2 * ROWS
     monkeypatch.setenv("EXL3_MOE_HIST_PREFILL_WEIGHT", "0")
@@ -379,6 +400,7 @@ def traffic(m):
 
 
 def test_with_equal_weights_the_prompt_decides(monkeypatch):
+    monkeypatch.setenv("EXL3_MOE_HIST_PREFILL_WEIGHT", "1")
     m = Layer()
     traffic(m)
     sweep(m)
@@ -469,8 +491,9 @@ def test_a_sweep_held_back_while_a_chunk_is_under_way_folds_nothing(monkeypatch)
 
 def test_with_the_weight_at_one_the_sweep_is_upstream_s(monkeypatch):
     # The same selections, a prompt's as prefill-size batches in one layer and all as
-    # decode-size batches in the other (upstream counts both in _split_hist): the histograms,
+    # decode-size batches in the other (upstream before 1.7.5 counts both in _split_hist): the histograms,
     # maps and swaps of every sweep identical bit for bit, and the weight never read by a sweep
+    monkeypatch.setenv("EXL3_MOE_HIST_PREFILL_WEIGHT", "1")
     monkeypatch.setenv("EXL3_MOE_CPU_SWAP_MAX", "2")
     monkeypatch.setenv("EXL3_MOE_CPU_SWAP_INTERVAL", str(10 ** 9))   # sweeps only where the test asks
     a, b = Layer(), Layer()
@@ -579,6 +602,7 @@ def test_the_profile_saves_what_the_sweep_ranks_by(tmp_path, monkeypatch):
 
 
 def test_with_the_weight_at_one_the_profile_is_upstream_s(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXL3_MOE_HIST_PREFILL_WEIGHT", "1")
     (a,), _ = layers(1)
     a._split_perm = None
     traffic(a)

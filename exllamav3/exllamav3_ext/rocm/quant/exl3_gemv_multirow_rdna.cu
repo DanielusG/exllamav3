@@ -844,16 +844,16 @@ __device__ __forceinline__ void exl3_gemv_mr_zero_epilogue
         else
         {
             const half* C_ = ((const half*) Cb) + (int64_t) t * stride * size_n + col0;
-            half sum[4] = {};
+            float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             for (int jj = 0; jj < stride; ++jj)
             {
                 #pragma unroll
-                for (int c = 0; c < 4; ++c) sum[c] = __hadd(sum[c], C_[c * 32]);
+                for (int c = 0; c < 4; ++c) sum[c] += __half2float(C_[c * 32]);
                 C_ += size_n;
             }
             #pragma unroll
             for (int c = 0; c < 4; ++c)
-                ((half*) Cb)[(int64_t) t * size_n + col0 + c * 32] = sum[c];
+                ((half*) Cb)[(int64_t) t * size_n + col0 + c * 32] = __float2half_rn(sum[c]);
         }
     }
 }
@@ -1591,6 +1591,12 @@ __device__ __forceinline__ float exl3_moe_act_gate(int act, bool gated, float g,
         float gc = limit * tanhf(g / limit);
         float uc = limit2 * tanhf(u / limit2);
         return gc * (1.0f / (1.0f + __expf(-g))) * uc;
+    }
+    if (act == MOE_COOP_ACT_CLAMPED_RELU2)
+    {
+        if (u <= 0.0f) return 0.0f;
+        float r = limit * tanhf(u / limit);
+        return r * r;
     }
     float x;
     if (!gated) x = fmaxf(0.0f, u);

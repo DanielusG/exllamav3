@@ -1044,7 +1044,7 @@ def real_job(prompt: int, chunk: int, interval: int, cached_pages: int = 0):
         max_chunk_size = chunk,
         model = types.SimpleNamespace(caps = {}),
         cache = None, draft_cache = None, draft_model = None,
-        mtp_draft = False, dflash_draft = False,
+        mtp_draft = False, dflash_draft = False, solospec_draft = False,
         # (upstream 1.6.9's: no pipeline of its own, no rolling checkpoint)
         pipeline = None, rolling_checkpoint = False, prev_ids = 0,
     )

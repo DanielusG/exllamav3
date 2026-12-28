@@ -5,8 +5,9 @@ from ...util.device_copy import to_device
 from ...ext import exllamav3_ext as ext
 from ...constants import PAGE_SIZE
 from ...util.tensor import g_tensor_cache
-from .bc_attn import bc_attn_enable, _trace_build, _compile_kernel, _get_sm_count, _is_pow2, BCKernelTooLarge, \
+from .bc_attn import bc_attn_enable, _trace_build, _compile_kernel, _compile_kernel_ladder, _get_sm_count, _is_pow2, BCKernelTooLarge, \
     signature_to_ast, MAX_BSZ, MAX_QLEN
+from .smem import halving_ladder
 
 
 def mla_absorb_signature() -> tuple[dict, bool]:
@@ -65,6 +66,8 @@ class BCMLA:
         self.w_q = m.q_proj.out_features
         self.w_kv = m.kv_a_proj_with_mqa.out_features
 
+        self.sysmem = bool(getattr(layer, "sysmem", False))
+        self.dsa_block_h = 16
         self.quant = isinstance(layer, CacheLayer_MLA_quant)
         if self.quant:
             self.cache_ckv, self.cache_scales, self.cache_kpe, self.k_bits = layer.get_qc()
@@ -209,7 +212,7 @@ class BCMLA:
     def _pointer_range_32(self) -> bool:
         """ROCm: whether every cache/plane allocation addressed by the MLA/DSA kernels fits under 2 GB
         (enables 32-bit buffer loads/stores; statics and weights are always well under 2 GB)."""
-        if not ROCM:
+        if not ROCM or self.sysmem:
             return False
         caches = (
             self.cache_ckv, self.cache_kpe, self.cache_scales,
@@ -334,15 +337,14 @@ class BCMLA:
                  BLOCK_K = mla_unfold_block_k(dev, H, D_c, D_v, unfold_bm)),
             4, 2, pointer_range_32 = ROCM)
 
-        # Static intermediates, shared between layers on the same device. Bucketed flat
-        # backings sliced to shape: every (bsz, q_len) slot draws from the same per-tag
-        # allocations instead of keeping a fresh set per distinct R, so late-configured
-        # slots (odd prefill-tail lengths, new draft depths) do not grow the footprint
-        # beyond the largest slot's
+        # Static intermediates, shared between layers on the same device: each tag allocates once
+        # at the fixed max slot capacity and every (bsz, q_len) slot slices its view from it.
+        max_r = MAX_QLEN if self.index_kpool else MAX_BSZ * MAX_QLEN
         def sbuf(tag, *shape, dtype = torch.half):
             n = 1
             for s in shape: n *= s
-            return g_tensor_cache.get_bucketed(dev, n, dtype, tag).view(*shape)
+            cap = (n // R) * max(R, max_r)
+            return g_tensor_cache.get(dev, (cap,), dtype, tag)[:n].view(*shape)
         q_full = sbuf("bcm_qfull", R, self.w_q)
         q_a = sbuf("bcm_qa", R, self.q_lora_rank) if self.q_lora_rank else None
         ckv_kpe = sbuf("bcm_ckvkpe", R, self.w_kv)
@@ -352,8 +354,20 @@ class BCMLA:
         q_lat = sbuf("bcm_qlat", H, R, D_c)
         o_lat = sbuf("bcm_olat", H, R, D_c)
         o = sbuf("bcm_o", R, H * D_v)
-        partial_o = sbuf("bcm_po", programs * splits_cap * block_rows * D_c if dense else 1, dtype = torch.float)
-        partial_ml = sbuf("bcm_ml", programs * splits_cap * block_rows * 2 if dense else 1, dtype = torch.float)
+        if dense:
+            def _mla_po(b, ql):
+                bm = triton.next_power_of_2(ql)
+                bh = min(max(16 // bm, 1), max(1, triton.next_power_of_2(H)))
+                pr = b * triton.cdiv(H, bh)
+                return pr * max(1, min(target // pr, 128)) * bm * bh
+            max_b = 1 if self.index_kpool else MAX_BSZ
+            p_cur = programs * splits_cap * block_rows
+            p_cap = max(p_cur, *(_mla_po(b, ql) for b, ql in ((1, 1), (1, MAX_QLEN), (max_b, 1), (max_b, MAX_QLEN))))
+            partial_o = g_tensor_cache.get(dev, (p_cap * D_c,), torch.float, "bcm_po")[:p_cur * D_c]
+            partial_ml = g_tensor_cache.get(dev, (p_cap * 2,), torch.float, "bcm_ml")[:p_cur * 2]
+        else:
+            partial_o = g_tensor_cache.get(dev, (1,), torch.float, "bcm_po")
+            partial_ml = g_tensor_cache.get(dev, (1,), torch.float, "bcm_ml")
         if self.quant:
             qtmp = sbuf("bcm_qtmp", R, D_c // 32 * self.k_bits, dtype = torch.int)
             stmp = sbuf("bcm_stmp", R, D_c // 32)
@@ -381,6 +395,7 @@ class BCMLA:
         )
         from .dsa_triton import (
             _dsa_indexer_fewq_kernel,
+            fewq_grid_y,
             _dsa_attn_split_kernel,
             _dsa_attn_combine_kernel,
         )
@@ -391,9 +406,10 @@ class BCMLA:
         D_c, D_r = self.kv_lora_rank, self.qk_rope_head_dim
         R = bsz * q_len
         R_pad = max(R, 8)   # cuBLASLt picks a ~13x slower kernel below M = 8 (bc_dsa pattern)
+        max_r = MAX_QLEN if self.index_kpool else MAX_BSZ * MAX_QLEN
+        max_r_pad = max(max_r, 8)
         full = self.indexer_mode == "full"
         BLOCK_H = 16
-        N_SPLITS = 16
         hb = -(-H // BLOCK_H)
         # kpool: selection picks topk/P pools, expansion emits raw indices plus up to P-1
         # tail tokens per query row
@@ -406,10 +422,11 @@ class BCMLA:
             sel = kp_pool = 0
             kp = -(-self.index_topk // 32) * 32
 
-        def sbuf(tag, *shape, dtype = torch.half):
+        def sbuf(tag, *shape, dtype = torch.half, r = R, cap_r = max_r):
             n = 1
             for s in shape: n *= s
-            return g_tensor_cache.get_bucketed(dev, n, dtype, tag).view(*shape)
+            cap = (n // r) * max(r, cap_r)
+            return g_tensor_cache.get(dev, (cap,), dtype, tag)[:n].view(*shape)
 
         k_idx_norm = k_plane_append = k_fewq = None
         x_st = kidx = kidx_n = qidx = wts = scores = None
@@ -417,9 +434,9 @@ class BCMLA:
         pr32 = self._pointer_range_32()
         if full:
             Hi, Di = m.index_n_heads, m.index_head_dim
-            x_st = sbuf("bcm_xst", R_pad, self.hidden_size)
+            x_st = sbuf("bcm_xst", R_pad, self.hidden_size, r = R_pad, cap_r = max_r_pad)
             x_st.zero_()
-            kidx = sbuf("bcm_kidxr", R_pad, Di)
+            kidx = sbuf("bcm_kidxr", R_pad, Di, r = R_pad, cap_r = max_r_pad)
             kidx_n = sbuf("bcm_kidxn", R, Di)
             k_idx_norm = _compile_kernel(dev, _mla_idx_norm_kernel,
                 {"k_raw": "*fp16:16", "w": "*fp16:16", "b": "*fp16:16", "k_out": "*fp16:16", "R": "i32"}
@@ -436,7 +453,7 @@ class BCMLA:
         k_gate_append = k_pool_update = k_pool_expand = None
         if full and P:
             from .dsa_triton import _dsa_pool_update_kernel
-            gidx = sbuf("bcm_gidx", R_pad, Di)
+            gidx = sbuf("bcm_gidx", R_pad, Di, r = R_pad, cap_r = max_r_pad)
             gidx.zero_()
             k_gate_append = _compile_kernel(dev, _mla_plane_update_kernel, plane_sig,
                 dict(page_size = PAGE_SIZE, D = Di, DST_D = 2 * Di, DST_OFF = Di), 2, 2,
@@ -451,11 +468,12 @@ class BCMLA:
 
         indices = dsa_arr = ws_ml = ws_acc = None
         k_dsa_split = k_dsa_combine = None
-        if regime == 1:
+        N_SPLITS = 0
+        if regime >= 1:
             if full:
                 Hi, Di = m.index_n_heads, m.index_head_dim
                 qidx = sbuf("bcm_qidx", R, Hi * Di)
-                wts = sbuf("bcm_wts", R_pad, Hi)
+                wts = sbuf("bcm_wts", R_pad, Hi, r = R_pad, cap_r = max_r_pad)
                 wts.zero_()
                 # Scoring covers the full plane capacity every step (bounds written -inf in
                 # kernel), so no stale scores survive from longer contexts
@@ -486,13 +504,14 @@ class BCMLA:
                 consts = dict(
                     H_i = Hi, H_pad = max(16, 1 << (Hi - 1).bit_length()), D_i = Di,
                     S_stride = s_max, compress_rate = P if P else 1,
-                    scale = Di ** -0.5 * Hi ** -0.5, BLOCK_N = 128,
+                    scale = Di ** -0.5 * Hi ** -0.5,
                     SEQ = q_len, MULTIROW = mr, EPP = PAGE_SIZE // P if P else PAGE_SIZE,
                     DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
                 )
-                k_fewq = _compile_kernel(dev, _dsa_indexer_fewq_kernel, sig, consts, 8, 2,
-                                         pointer_range_32 = pr32)
-                fewq_gy = s_max // 128
+                k_fewq, fewq_block_n = _compile_kernel_ladder(
+                    dev, _dsa_indexer_fewq_kernel, sig, consts,
+                    "BLOCK_N", halving_ladder(128, 32), 8, 2, pointer_range_32 = pr32)
+                fewq_gy = fewq_grid_y(dev, R, s_max // fewq_block_n)
 
             # The indices static is deliberately SHARED between layers (one tag): layers run
             # in order on one stream, so a full layer's selection is in place when its shared
@@ -510,10 +529,6 @@ class BCMLA:
                          MULTIROW = 0, BLOCK = 256), 4, 1, pointer_range_32 = ROCM)
             if bsz > 1:
                 dsa_arr = g_tensor_cache.get(dev, (2, MAX_BSZ), torch.int32, "bcm_dsa_arr")
-            # ws_acc rows are D_c wide: OUT_LATENT never accumulates the rope half
-            ws_ml = sbuf("bcm_dsa_wsml", R * hb * N_SPLITS * BLOCK_H * 2, dtype = torch.float)
-            ws_acc = sbuf("bcm_dsa_wsacc", R * hb * N_SPLITS * BLOCK_H * D_c, dtype = torch.float)
-            self.slot_indices[(bsz, q_len)] = indices
 
             # Packed latent cache: the gather kernel reads the int32 pages through the
             # shared QC loaders (scales + H32 appended to the runtime args)
@@ -530,23 +545,6 @@ class BCMLA:
                 "H", "page_size", "D_c", "D_c_pad", "D_r", "K_pad", "compress_rate", "scale",
                 "HAS_WINDOW", "DENSE_POOL", "BLOCK_H", "BLOCK_N", "BLOCK_W", "SEQ",
                 "MULTIROW", "DEBUG_BOUNDS", "DEBUG_PAGES", "Q_SPLIT", "OUT_LATENT", "QC")}
-            consts_s = dict(
-                H = H, page_size = PAGE_SIZE, D_c = D_c,
-                D_c_pad = 1 << (D_c - 1).bit_length(), D_r = D_r, K_pad = kp,
-                compress_rate = 1, scale = float(self.sm_scale),
-                HAS_WINDOW = False, DENSE_POOL = False,
-                BLOCK_H = BLOCK_H, BLOCK_N = 32, BLOCK_W = 16,
-                # MULTIROW under Q_SPLIT only routes each job to its own block-table row;
-                # the per-job state args stay scalar (causality lives in the selection)
-                SEQ = q_len, MULTIROW = 1 if bsz > 1 else 0,
-                DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
-                Q_SPLIT = 1, OUT_LATENT = 1,
-                QC = self.k_bits if self.quant else 0,
-            )
-            # ROCm: 8 warps spill far less to scratch on these parts
-            k_dsa_split = _compile_kernel(dev, _dsa_attn_split_kernel, sig_s, consts_s, DSA_SPLIT_WARPS, 2,
-                                          pointer_range_32 = pr32)
-
             sig_c = {
                 "ws_ml": "*fp32:16", "ws_acc": "*fp32:16", "sinks": "*fp32:16",
                 "derot_inv_freq": "*fp32:16",
@@ -555,14 +553,59 @@ class BCMLA:
             } | {n: "constexpr" for n in (
                 "H", "D_c", "D_r", "HAS_SINKS", "DEROTATE", "HPG", "BLOCK_H", "BLOCK_D",
                 "SEQ", "MULTIROW", "OUT_LATENT", "QC")}
-            consts_c = dict(
-                H = H, D_c = D_c, D_r = D_r, HAS_SINKS = self.sinks is not None, DEROTATE = False,
-                HPG = 0, BLOCK_H = BLOCK_H, BLOCK_D = 128,
-                SEQ = 1, MULTIROW = 0, OUT_LATENT = 1,
-                QC = self.k_bits if self.quant else 0,
+
+            if regime == 1 and self.sysmem and H >= 32:
+                # Host-backed pools bypass GPU L2: merge 32 heads into one head-block when shared
+                # memory fits so each split halves its PCIe cache reads without changing math
+                dsa_ladder = ((32, 32, 2), (32, 32, 1), (16, 32, 2))
+            else:
+                dsa_ladder = ((16, 32, 2),)
+
+            split_pr32 = ROCM if regime == 2 else pr32
+            for idx_cfg, (bh, bn, ns) in enumerate(dsa_ladder):
+                consts_s = dict(
+                    H = H, page_size = PAGE_SIZE, D_c = D_c,
+                    D_c_pad = 1 << (D_c - 1).bit_length(), D_r = D_r, K_pad = kp,
+                    compress_rate = 1, scale = float(self.sm_scale),
+                    HAS_WINDOW = False, DENSE_POOL = False,
+                    BLOCK_H = bh, BLOCK_N = bn, BLOCK_W = 16,
+                    # MULTIROW under Q_SPLIT only routes each job to its own block-table row;
+                    # the per-job state args stay scalar (causality lives in the selection)
+                    SEQ = q_len, MULTIROW = 1 if bsz > 1 else 0,
+                    DEBUG_BOUNDS = 0, DEBUG_PAGES = 0,
+                    Q_SPLIT = 1, OUT_LATENT = 1,
+                    QC = self.k_bits if self.quant else 0,
+                )
+                consts_c = dict(
+                    H = H, D_c = D_c, D_r = D_r, HAS_SINKS = self.sinks is not None, DEROTATE = False,
+                    HPG = 0, BLOCK_H = bh, BLOCK_D = 128,
+                    SEQ = 1, MULTIROW = 0, OUT_LATENT = 1,
+                    QC = self.k_bits if self.quant else 0,
+                )
+                try:
+                    # ROCm: 8 warps spill far less to scratch on these parts
+                    k_dsa_split = _compile_kernel(dev, _dsa_attn_split_kernel, sig_s, consts_s, DSA_SPLIT_WARPS, ns,
+                                                  pointer_range_32 = split_pr32)
+                    k_dsa_combine = _compile_kernel(dev, _dsa_attn_combine_kernel, sig_c, consts_c, 4, 2,
+                                                    pointer_range_32 = ROCM)
+                    BLOCK_H = bh
+                    break
+                except BCKernelTooLarge:
+                    if idx_cfg == len(dsa_ladder) - 1:
+                        raise
+
+            hb = -(-H // BLOCK_H)
+            self.dsa_block_h = BLOCK_H
+            sms2 = 2 * _get_sm_count(dev)
+            N_SPLITS = max(1, min(16, sms2 // max(R * hb, 1)))
+            max_ws_units = max(
+                r_ * hb * max(1, min(16, sms2 // max(r_ * hb, 1)))
+                for r_ in range(1, max(R, max_r) + 1)
             )
-            k_dsa_combine = _compile_kernel(dev, _dsa_attn_combine_kernel, sig_c, consts_c, 4, 2,
-                                            pointer_range_32 = ROCM)
+            # ws_acc rows are D_c wide: OUT_LATENT never accumulates the rope half
+            ws_ml = g_tensor_cache.get(dev, (max_ws_units * BLOCK_H * 2,), torch.float, "bcm_dsa_wsml")[:R * hb * N_SPLITS * BLOCK_H * 2]
+            ws_acc = g_tensor_cache.get(dev, (max_ws_units * BLOCK_H * D_c,), torch.float, "bcm_dsa_wsacc")[:R * hb * N_SPLITS * BLOCK_H * D_c]
+            self.slot_indices[(bsz, q_len)] = indices
 
         self.bc.configure_slot_dsa(
             bsz, q_len, regime, x_st, kidx, kidx_n, qidx, wts, scores, indices,
@@ -570,6 +613,47 @@ class BCMLA:
             k_dsa_split, k_dsa_combine, hb, N_SPLITS, fewq_gy,
             gidx, pool_idx, k_gate_append, k_pool_update, k_pool_expand,
         )
+
+        if regime == 2:
+            from .mla_triton import _mla_stage_external_kv_kernel
+            npw = -(-kp // PAGE_SIZE)
+            if self.quant:
+                groups = D_c // 32
+                w_tot = groups * self.k_bits
+                stage_ckv = g_tensor_cache.get(dev, (kp, w_tot), torch.int, "bcm_stage_ckv_q")
+                stage_scales = g_tensor_cache.get(dev, (kp, groups), torch.half, "bcm_stage_sc")
+                c_ptr_t = "*i32:16"
+            else:
+                stage_ckv = g_tensor_cache.get(dev, (kp, D_c), torch.half, "bcm_stage_ckv")
+                stage_scales = None
+                c_ptr_t = "*fp16:16"
+            stage_kpe = g_tensor_cache.get(dev, (kp, D_r), torch.half, "bcm_stage_kpe") if D_r > 0 else None
+            stage_bt = g_tensor_cache.get(dev, (npw,), torch.int32, "bcm_stage_bt")
+            stage_bt.copy_(torch.arange(npw, dtype = torch.int32, device = dev))
+            stage_indices = sbuf("bcm_stage_idx", R, kp, dtype = torch.int32)
+
+            sig_stage = {
+                "ext_indices": "*i32:16", "block_table": "*i32:16",
+                "cache_ckv": c_ptr_t, "cache_scales": "*fp16:16", "cache_kpe": "*fp16:16",
+                "own_ckv": c_ptr_t, "own_scales": "*fp16:16", "own_kpe": "*fp16:16",
+                "stage_ckv": c_ptr_t, "stage_scales": "*fp16:16", "stage_kpe": "*fp16:16",
+                "stage_indices": "*i32:16",
+                "shared_hw": "i32", "ext_k_len": "i32",
+            } | {n: "constexpr" for n in (
+                "page_size", "D_c", "D_c_pad", "D_r", "K_pad", "Q_LEN", "Q_PAD", "QC")}
+            consts_stage = dict(
+                page_size = PAGE_SIZE, D_c = D_c, D_c_pad = 1 << (D_c - 1).bit_length(),
+                D_r = D_r, K_pad = kp, Q_LEN = q_len, Q_PAD = 1 << (q_len - 1).bit_length(),
+                QC = self.k_bits if self.quant else 0,
+            )
+            k_stage_ext = _compile_kernel(
+                dev, _mla_stage_external_kv_kernel, sig_stage, consts_stage,
+                2, 1, pointer_range_32 = pr32,
+            )
+            self.bc.configure_slot_staged(
+                bsz, q_len, regime, stage_ckv, stage_scales, stage_kpe,
+                stage_bt, stage_indices, k_stage_ext, kp,
+            )
 
     def step(
         self,
@@ -582,6 +666,7 @@ class BCMLA:
         position_ids: torch.Tensor | None,
     ) -> torch.Tensor | None:
         bsz, q_len, _ = x.shape
+        shared_hw = int(params.pop("mla_shared_history", 0) or 0)
 
         # kpool slots are single-job only: the batched scoring path derives token-unit
         # bounds on device, and the pooled scan counts pools
@@ -589,12 +674,26 @@ class BCMLA:
             return None
 
         ext_k_len = 0
+        ext_shared_hw = 0
         if self.gathered:
             sel = params.get("mla_selection")
             if sel is None or sel[0].shape[1] != self.k_pad:
                 return None
             ext_indices, ext_k_len = sel
-            regime, t_total = 1, 0
+            ext_indices = to_device(ext_indices, x.device)
+            use_staged = (
+                self.sysmem and
+                self.module.indexer_mode == "external" and
+                bsz == 1 and
+                q_len > 1 and
+                shared_hw > 0 and
+                shared_hw + q_len <= self.k_pad and
+                ext_k_len <= shared_hw + q_len
+            )
+            regime = 2 if use_staged else 1
+            if use_staged:
+                ext_shared_hw = shared_hw
+            t_total = 0
             if bsz == 1:
                 position = params["_mla_host_seqlens"][0]
         elif self.indexer_mode is None:
@@ -629,7 +728,7 @@ class BCMLA:
             "BC_MLAttention: ext_indices must be 16-byte aligned"
         y = torch.empty((bsz, q_len, self.hidden_size), dtype = self.o_dtype, device = x.device)
         self.bc.run(bsz, q_len, x, y, cache_seqlens, block_table, position, positions,
-                    position_ids, regime, t_total, ext_indices, ext_k_len)
+                    position_ids, regime, t_total, ext_indices, ext_k_len, ext_shared_hw)
         if regime and self.indexer_mode == "full":
             params["dsa_topk_indices"] = self.slot_indices[(bsz, q_len)]
         return y

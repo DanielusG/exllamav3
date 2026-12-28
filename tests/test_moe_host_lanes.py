@@ -306,7 +306,9 @@ def load():
     stub("util.device_copy", host_to_device = lambda t, device: t)
     stub("util.backend", MOE_MEMOPS = True)     # (1.7.4: the CUDA default of EXL3_MOE_MEMOPS)
     stub("model.moe_cpu_affinity", plan_host_cpus = None, parse_host_lps = None, default_worker_threads = None,
-         apply_process_affinity = None, process_cpus = None)
+         apply_process_affinity = None, process_cpus = None,
+         # (1.7.5, 603c31c4: the torch thread cap of host-pinned execution)
+         set_host_torch_threads_cap = lambda *a, **k: None, sync_host_torch_threads = lambda: None)
     stub("util.misc", Cleanupper = lambda: None, install_parent_death_signal = lambda: None)
     stub("util.shm", check_shm_capacity = lambda *a: None)
     stub("util.memory", check_host_memory = lambda *a, **k: None, windows_memory_status = lambda: None)
@@ -1405,3 +1407,20 @@ def test_a_demotion_waits_for_the_arena_s_dma_in_flight(monkeypatch):
     issued = len(promo.issued)
     h.demote_expert(0, 2, linears)
     assert [k for _, k in promo.issued[issued:]] == ["copy", "record"]
+
+
+def test_the_per_expert_fallback_applies_nemochonk_s_clamped_relu2():
+    """The streamed prefill's per-expert path (MoeCpuHost._act, the fallback the batched tiers leave)
+    with NemoChonk's gateless clamped ReLU^2 (activation 6): relu(c * tanh(u / c))^2, as the kernels'
+    _clamped_relu2 and the worker's case 6, not the plain relu^2 upstream 1.7.6 falls through to"""
+    import torch as real_torch
+    u = real_torch.linspace(-40, 40, 81).half().view(1, -1)
+    c = 16.0
+    got = HOST.MoeCpuHost._act(None, {"activation": 6, "act_limit": c}, None, u)
+    x = u.float()
+    r = c * real_torch.tanh(x.clamp(min = 0) / c)
+    assert real_torch.equal(got, (r * r).half())
+    plain = HOST.MoeCpuHost._act(None, {"activation": 2, "act_limit": 0.0}, None, u)
+    assert not real_torch.equal(got, plain)
+    # (the clamp bites above c: relu^2 of 40 is 1600, the clamped one stays under c^2 = 256)
+    assert float(got.max()) < c * c < float(plain.max())

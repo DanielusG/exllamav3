@@ -26,6 +26,7 @@ from ..util.device_copy import host_to_device
 from ..util.rope import RopeSettings, RoPE
 from ..util.tensor import get_for_device, to2
 from . import Module, Linear, RMSNorm
+from .linear import has_runtime_lora, lora_epoch
 from ..constants import PAGE_SIZE
 from .attention_fn.triton_paged import paged_attn_triton_decode
 from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen
@@ -94,6 +95,9 @@ class SharedKVAttention(Module):
         self._bt_cache = {}
         # Native step objects per source tensor pair (see attention_fn/bc_shared_kv.py); False = declined
         self.bc_attn = {}
+        # Runtime LoRA routing, refreshed when an adapter is attached or detached (_lora_refresh)
+        self._lora_epoch = -1
+        self._lora_any = False
 
 
     def attach_source(self, kind: str, layer_idx: int, module = None, shard = None):
@@ -163,7 +167,7 @@ class SharedKVAttention(Module):
         """The target's window ring viewed as a paged cache, and each row's in-ring length"""
         tmod = self.source_module
         if self.source_shard is not None:
-            rsl = self.source_shard().tp_recurrent_lookup[id(rsg[0].cache)]
+            rsl = self.source_shard().tp_recurrent_lookup[id(rsg[0].cache)][instance]
         else:
             rsl = rsg[0].cache.get_recurrent_layer((self.source_layer_idx, instance))
         k_states, v_states = rsl.get_state_tensors()
@@ -180,6 +184,12 @@ class SharedKVAttention(Module):
         return k_pages, v_pages, bt, seqlens, S
 
 
+    def _lora_refresh(self):
+        # The native shared-KV graph has no LoRA stage: fall back to the python path while an
+        # adapter is attached to q_proj or o_proj (recomputed on lora_epoch)
+        self._lora_epoch = lora_epoch.value
+        self._lora_any = has_runtime_lora(self.q_proj, self.o_proj)
+
     @override
     def forward(
         self,
@@ -189,6 +199,8 @@ class SharedKVAttention(Module):
     ) -> torch.Tensor:
         assert self.source_kind is not None, f"{self.key}: not attached to a target layer"
         assert params.get("attn_mode", "flash_attn") == "flash_attn", "SharedKVAttention runs in decode mode only"
+        if self._lora_epoch != lora_epoch.value:
+            self._lora_refresh()
         bsz, seqlen, _ = x.shape
         # Source pages and their addressing, shared by the native and the python path. A quantized source layer
         # is read in place (QCK/QCV in the native kernels, online dequant in the triton decode) when its format
@@ -199,7 +211,7 @@ class SharedKVAttention(Module):
             block_table = get_for_device(params, "block_table", self.device)
             cache_seqlens = get_for_device(params, "cache_seqlens", self.device)
             if self.source_shard is not None:
-                layer = self.source_shard().tp_cache_lookup[id(cache)]
+                layer = self.source_shard().tp_cache_lookup[id(cache)][params.get("layer_instance") or 0]
             else:
                 layer = cache.layers[self.source_layer_idx, params.get("layer_instance") or 0]
             if getattr(layer, "qk", None) is not None and getattr(layer, "compand_a", 0.0) == 0.0 and self.head_dim % 32 == 0:
@@ -214,7 +226,7 @@ class SharedKVAttention(Module):
             k_cache, v_cache, block_table, cache_seqlens, max_kv_len = self._ring_pages(rsg, params.get("layer_instance") or 0)
         if (
             _bc_attn_enable and x.dtype == torch.float16 and x.is_contiguous() and
-            bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen
+            bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen and not (self._lora_any and params.get("use_lora", True))
         ):
             o = self._bc_step(x, k_cache, v_cache, block_table, cache_seqlens, params, qc = qc)
             if o is not None:

@@ -17,8 +17,9 @@ scenarios 10-12 of the exact check. Production had run that branch since 08:51 t
 `flash-next-placement`, on v1.5.4) was ported onto `flash-next-1.6.2` one feature at a time. Every
 feature stays behind a switch of its own, off by default: with every switch off this branch
 behaves as upstream v1.6.3, but for the fixes of upstream's own code, which have no switch and
-change nothing in a run that does not reach what they fix (one so far: "A page a prompt chunk has
-written is not handed back", below).
+change nothing in a run that does not reach what they fix (the first was "A page a prompt chunk has
+written is not handed back", below; each move's section lists those it added: "Found by the review
+of the merged tree").
 
 Everything on this branch is Python. The checkout is used without building anything: put it
 ahead of the installed package on `PYTHONPATH` (the server's wrapper does
@@ -98,6 +99,151 @@ This branch has run in production since 2026-10-18 13:16 (the server's switch to
 with production's flags, which turn every switch of this branch on), without the exact check on
 1.6.3 before it. Every measure below was made on 1.5.4 or 1.6.2, and where a section says a
 feature has not yet run on this base, that is about its measures and checks.
+
+## The move to 1.7.6 (2026-12-28, branch `flash-next-1.7.6`; not yet run on the cards)
+
+`git merge v1.7.6` (ae654789) into `flash-next-1.7.4`: the 109 upstream commits of 1.7.5-1.7.6 (44
+merge commits besides), asked for NemoChonk-Nano-95B-A7B (Mistral 5), which upstream supports from
+1.7.5. It runs on turboderp's published **1.7.6** wheel (cu132, torch 2.11, cp312) and on nothing
+older: the fork changes no native code over v1.7.6 (`git diff v1.7.6 -- exllamav3/exllamav3_ext` is
+empty), and the 1.7.6 sources call what a 1.7.4 extension lacks or takes otherwise
+(`ext.clamped_relu2_mul` at import, `BC_BlockSparseMLP(act_clamped_relu2=)`, `run_bszN_routed`'s
+`use_lora`, `moe_split_map` with no histogram, the `gdp_*` kernels, `RewindLayer(step_qkv_dim=,
+steps_per_token=)`). **An extension built from older sources at the checkout's root (the paired CPU
+kernels' build) must be removed**: it shadows the wheel's, and `import exllamav3` fails on it. The
+disk tier's fingerprint covers the library's version, so the first boot opens a new, empty
+directory.
+
+What 1.7.5-1.7.6 bring that matters here:
+- NemoChonk (000e43e9): 32 Gated DeltaProduct layers (`GatedDeltaNet` with `num_householder` 3,
+  daf080b7: three delta-rule updates per token, folded into a scan three times the pass), 8 NoPE
+  sparse MQA layers with a DSA indexer that does not compress (`compress_ratio` 1: the raw keys are
+  the pooled plane), latent MoE (512 experts, 10 per token, gateless clamped ReLU^2, a shared expert,
+  `alt_residual_channel`), WideResidual streams, an MTP head of depth 3, a Pixtral vision tower.
+- Runtime LoRA (unused here), the SoloSpec drafter, the loop detector in C++ (28e94fb8).
+- Workspaces (#792): `GTensorCache` keys are tuples, `get_scratch` keeps one backing per (device,
+  dtype, tag) grown in place, per-site `_ws_cache` / `_xw_cache` in the hyperconnections.
+- c9478145: prefill-size selections no longer counted in the routing histogram (under the
+  placement weight, "What changed with 1.7.6").
+- f2330e80 (`copy_align`), 819570df (the disk writer parks stash releases, the main thread drains
+  them), 77029fb4 (`max_skips = None`), the MTP fixes c412fa4b, 7b453c26, 004f335b, 28999c3d.
+- New GEMM and decode kernels (split-K GEMM, wide-row Triton paged decode 7b7998f0): Flash-Next's
+  numbers move a little whatever the switches.
+
+**10 files conflicted**:
+- `util/tensor.py`, semantic: `make_key` returns upstream's tuple plus the lane when it is not 0;
+  `get`, `get_scratch` and `get_bucketed` (kept for the fork's tests) key by it; the host fast
+  path's own variants are gone (tuple keys need no formatting).
+- `cache/qsa.py`, semantic: the ring is forced off for a layer whose indexer does not compress
+  (`raw_k` is `pooled`); `copy_page` and `get_tensors` take the ring, the aliased plane or the full
+  one. `cache/cache.py` (merged by itself) refuses or reports the ring only for indexers that
+  compress.
+- `modules/attention_fn/bc_attn.py`, semantic: upstream's new DSA branch of `_configure_qsa`
+  kept, the ring's kernels in the QSA branch only.
+- `modules/block_sparse_mlp_cpu.py`, semantic: the prefill weight on c9478145 (under the placement
+  weight).
+- `modules/block_sparse_mlp.py`, semantic: the per-lane GPU counts beside upstream's LoRA guard;
+  upstream's `run_bszN` arguments with the host fast path's `out_bszn` view.
+- `modules/gated_delta_net.py`, semantic: the staggered decode's per-staging-set rewind records
+  take upstream's `step_qkv_dim` / `steps_per_token`; the in-pass capture's stop is in scan steps
+  (`cap.offset * num_householder`); the fused decode's guard has both sides' conditions.
+- `modules/gated_delta_net_fn/gated_delta_rule.py`, mechanical: `split_at` / `on_split` beside
+  `qkv_tuple`.
+- `generator/generator.py`, semantic: the MTP draft loop on c412fa4b's per-step `step_seqlens`
+  from the fork's fold start; 7b453c26's `_mtp_stepped` read where the fork's `_iterate_gen_co`
+  starts and set when a fold gave the first draft; the pause repair (004f335b, 7b453c26) moved into
+  `_mtp_pause_repair` for the plain and the batched update paths, the rewound job's repair into
+  `_mtp_update`; the backfill's waiting jobs honour `max_skips = None`; SoloSpec's dispatch after
+  the staggered decode's.
+- `generator/pagetable.py`, `generator/sampler/custom.py`, mechanical: both sides.
+
+**What the merge would have broken without a word**, and what was done:
+- *The in-pass checkpoint on a Gated DeltaProduct layer*: the scan's stop at the boundary's tokens
+  would have been a third of the way there. `split_at` counts scan steps (`gated_delta_net.py`).
+  Test: `test_a_gated_delta_product_layer_takes_the_state_after_all_of_the_boundary_s_updates`, CPU
+  stand-ins of `gdp_ba_gate_op`, `gdp_expand_qkv` and `gdp_expand_conv` written from `gdn.cu` and
+  checked element by element against its index formulas; it fails without the factor.
+- *The staggered decode's hold on such a layer* copies `bsz * seqlen * num_householder` staged rows
+  (`_stagger_hold_spec`); test `test_the_hold_copies_every_row_a_gated_delta_product_layer_staged`.
+- *The host fast path against #792*: its views had come from `get_bucketed` entries the plain path
+  no longer makes, so the two settings would have used different buffers. The fast `_mix` and
+  `apply_` now take upstream's fixed-capacity `get()` entries, sliced (under the host fast path,
+  with what is left of its gain).
+- *The MTP fixes on the fork's draft loop*: the pause repair copies its rows (pinned views would
+  alias), and a rewind clears the job's `mtp_fold` (`job.py`), which would otherwise hand the next
+  step a draft of the rejected positions.
+- *The prefill weight on c9478145*: the variable now means unset (or not a number, which 1.7.4 read
+  as 1) = 1.7.6, 1 = 1.7.4, any other number as before.
+- *The backfill and `max_skips = None`*: such a job is never "passed over", as upstream's requeue.
+
+**Found by the review of the merged tree:**
+- *A load with `verbose` raised* (upstream's, stock 1.7.6 has it): autosplit's report of a
+  measuring forward that left more than 16 MiB resident formats `k.split("/")` on the new tuple
+  keys (`model/model_ls.py`). The server passes `verbose` with `--moe-device-split`, production's
+  flag, and the first QSA or DSA layer of a card can cross the threshold. The tag is read at index
+  3; `util/memory.py`'s `vram_accounting` too, where the lane at the end would have been taken for
+  the tag.
+- *NemoChonk on the CPU split's per-expert path* (upstream's): `MoeCpuHost._act` had no case for
+  activation 6 and applied the plain ReLU^2, without the clamp: wrong values for a streamed expert
+  on that path (`EXL3_MOE_STREAM_BATCH_RECON=0`, experts with biases, the batched tier's limits
+  set, more than 16384 rows of one expert in a chunk; not with the defaults). Fixed (no switch);
+  test `test_the_per_expert_fallback_applies_nemochonk_s_clamped_relu2`.
+- *The first module's step count read across lanes*: 973cdb93's `is_prefill` reads
+  `_split_submit_rows`, which the decode on lane 0 and a chunk on a lane both write through the
+  first split module; `_split_swap_tick` now takes the rows from the submit.
+- *The overnight exact check* took weight 1 for the switch off; it records None when the variable
+  is unset (`exact_check_child.py`), and 1 counts as a switch on.
+- Documentation: the ring's unfused slot kernels share the eager pool update's token-order sum
+  (under the ring); stale `get_bucketed` and `fast_keys` text.
+
+Left as they were, for a decision (none of them comes from the merge):
+- *A checkpoint read back from a pending disk write keeps its deferred release* (upstream's since
+  1.6.2, so production's too with the disk tier): `DiskPageCache.read_state` hands back the stash
+  of a write still queued, the very object, and `RecurrentCache.get_stashed` puts it in RAM again,
+  while the release an earlier eviction of it deferred stays registered; when the write lands that
+  release runs and the host pool reuses buffers a RAM checkpoint still holds (a later resume from
+  it reads another state), and its next eviction releases them a second time. 819570df only moves
+  when the release runs. The fix proposed: in `read_state`'s pending branch, under the lock, drop
+  the deferred release (`_deferred_release.pop(id(st))`), RAM owning the stash again.
+- *SoloSpec's draft writes target pages past what the decode stages* (upstream's, outside the
+  fork's page-revert fix; SoloSpec is unused here): a page so written and then reverted goes back
+  to another conversation with slots overwritten. Proposed: `forget_revert` over the draft's
+  width before the draft forward.
+- Parked releases wait for the next drain while `_insert` allocates new pool buffers (bounded;
+  optional: a drain at the top of `RecurrentCache._insert`).
+- `_stream_fused_t` (`moe_cpu_host.py`) admits activations 0, 1, 2 and 5 only, so NemoChonk's
+  streamed experts never take the fused tier the 1.7.6 kernels can run them on
+  (`MOE_ACT_CLAMPED_RELU2_NOGATE`): correct, slower, upstream's choice.
+
+**NemoChonk and the fork's features.** Every switch is per generator and model-agnostic; on
+NemoChonk:
+- the staggered decode, the in-pass checkpoint, the tail checkpoint and the exact resume work on
+  the Gated DeltaProduct layers' state through the fixes above (the stash is upstream's: its conv
+  window is `fdim_qkv = (1 + P) * k_dim + P * v_dim` channels);
+- the QSA raw-key ring does not apply: the DSA indexer keeps no raw plane (`Cache` says so at
+  boot, the server reports it off);
+- the CPU split, the prefill thread and the pipeline, the placement weight: the latent experts and
+  the gateless activation reach the worker as upstream registers them;
+- the MTP head (depth 3) under the batched verify and update and the draft windows: unverified
+  shapes until the cards;
+- content-addressed pages: Pixtral's embeddings get digests like any `MMEmbedding`.
+
+Tests, on the development machine without a GPU (2026-12-28; ~4 GB of RAM, few threads): the
+fork's own (`python -m pytest --noconftest tests/test_*.py`) 821 passed, 49 skipped, 3 failed:
+`test_gated_delta_net_takes_a_capture_in_a_short_pass_as_a_pass_ending_there_leaves` with fp32
+pools at (21, 6), (21, 2), (60, 2), which fail the same on `flash-next-1.7.4` there (the output
+projection's BLAS rounding over two row counts, last bit; the states are equal). Six adversarial
+reviews of the merged tree (Gated DeltaProduct and the recurrent state, MTP, workspaces and fast
+paths, sparse attention and the cache, the CPU split, page identity and tiers) and one of the fixes
+they led to, static only. The
+server's suite (branch `upgrade-1.7.6`) passes on a harness of this tree, stubbed and real, on
+stock 1.7.6 and on `flash-next-1.7.4`. Upstream's own tests
+in `tests/*/` build the extension and were not run.
+
+What only the cards can confirm: the Gated DeltaProduct parts (checkpoint in pass, staggered
+rewind, exact resume) against a pass that ended there, bit for bit (the exact check); NemoChonk's
+MTP head under the fork's decode paths; Flash-Next's numbers on the new kernels and wheel
+(including whether the paired CPU kernels gained from the local toolchain); then production.
 
 ## The move to 1.7.4 (2026-12-13, branch `flash-next-1.7.4`; not yet run on the cards)
 
@@ -1246,8 +1392,10 @@ of the ones taken out (`disk_withdrawn`, `disk_dropped`, `disk_left`, below).
   both), a file is removed (`disk_dropped`; also when the RAM copy had been evicted before, its
   file written then: `discard` returns False and `stash_replaced` does not move, nothing left
   RAM for it). A write the writer thread has started, or that the ranks of a tensor-parallel
-  side are doing, cannot be taken back (`disk_left`): the release waits for it and the file
-  stays, for `prune_states` (which keeps it if it is `min_state_distance` past the checkpoint
+  side are doing, cannot be taken back (`disk_left`): the release waits for it (since 1.7.6,
+  819570df, a release the write had held is parked when the write lands and runs at the main
+  thread's next `drain_deferred_releases`: the next `write_state`, `read_state`,
+  `on_queue_drained` or `close`) and the file stays, for `prune_states` (which keeps it if it is `min_state_distance` past the checkpoint
   kept below it). In the steady state none of that is written: write-behind queues no page
   within two of the position, so a tail checkpoint has moved on before its page reaches the disk
   and its candidate is withdrawn. A file is written at once when the page is on disk already (the
@@ -1729,8 +1877,9 @@ without the compiled extension. Not yet run in production.
 
 ### Expert placement that follows the decode (`EXL3_MOE_HIST_PREFILL_WEIGHT`)
 
-Off by default: at the default weight, 1, nothing of it runs and the placement is upstream's,
-histogram for histogram. For a model with CPU split experts placed by the dynamic sweep. In the
+Off by default: with the variable unset nothing of it runs and the placement is upstream's,
+histogram for histogram (since 1.7.6 upstream counts no prefill-size selection at all, c9478145;
+up to 1.7.4 every selection counted one: "What changed with 1.7.6", below). For a model with CPU split experts placed by the dynamic sweep. In the
 server: `--moe-swap-prefill-weight` (rule 20 of its `AGENTS.md`), which sets the variable in
 `apply_env` and shows `hist_prefill_weight()` as `/status.moe.prefill_weight`.
 
@@ -1755,7 +1904,7 @@ each case):
 With 12 worker threads and weight 0: 67.8-69.9 tok/s and 7.50 s. In the overlap the two weights
 give 32-33 tok/s and 11.4-12.0 s (30.6 and 11.7 with equal weights).
 
-- `exllamav3/modules/block_sparse_mlp_cpu.py`: while the weight is not 1, the selections of a
+- `exllamav3/modules/block_sparse_mlp_cpu.py`: while a weight other than 1 is given, the selections of a
   prefill-size batch (at least the CPU expert host's `stream_min_rows` rows,
   `EXL3_MOE_STREAM_MIN_ROWS`, 32) are counted in `_split_hist_pf` instead of `_split_hist`
   (`_split_hist_apart`, which makes it on first use), and `run_pending_swap_sweeps` folds them
@@ -1765,9 +1914,12 @@ give 32-33 tok/s and 11.4-12.0 s (30.6 and 11.7 with equal weights).
   does not reach after the sweep. `split_hits()` gives both histograms.
 - `EXL3_MOE_HIST_PREFILL_WEIGHT` is read at every sweep, for the fold, and at every prefill-size
   batch of a split layer, for whether to count it apart: the weight in force decides, whenever
-  it was set. 1 (the default, and what a value that is not a number reads as): nothing is
-  counted apart, no second histogram is made, a sweep neither reads the variable nor folds. 0:
-  the placement follows generated tokens only. A small weight (0.004 is one prompt selection in
+  it was set. Unset, or a value that is not a number: upstream 1.7.6's rule, a prefill-size
+  batch counts nothing (`hist_prefill_weight()` reads 0.0, `hist_prefill_weight_set()` False). 1:
+  every selection counts one in `_split_hist`, upstream's rule up to 1.7.4; nothing is counted
+  apart, no second histogram is made, a sweep neither reads the variable nor folds. 0: counted
+  apart and folded at nothing, so the placement follows generated tokens only (the same placement
+  as unset, at the cost of the second histogram). A small weight (0.004 is one prompt selection in
   250, about the ratio of the two costs on that bench) lets prompts fill the slots the decode
   leaves undecided.
 - What the server shows as hit rate is computed from `_split_hist` around a sweep: with a weight
@@ -1776,6 +1928,16 @@ give 32-33 tok/s and 11.4-12.0 s (30.6 and 11.7 with equal weights).
 What it costs when it runs: nothing written anywhere; one more histogram per split layer (E
 floats on its card); two small kernels per layer at each sweep; one read of the environment per
 split layer and prefill-size batch.
+
+**What changed with 1.7.6.** Upstream's c9478145 stops counting prefill-size selections in the
+routing histogram (`moe_split_map` takes the histogram as optional, and the prefill path passes
+none): its own answer to the problem this section measures, at weight 0. The merge keeps upstream's
+rule as the default and the fork's weight as the switch, so the variable now means: unset, the
+1.7.6 rule; 1, the rule up to 1.7.4; anything else, counted apart and folded at that weight, as
+before (`_split_hist_prefill()` picks the histogram a prefill-size batch counts into, None for
+none). Production's 0.004 keeps its meaning. With promote-on-miss and a weight given, a prefill
+batch counts into `_split_hist`, as it did. The server's `/status.moe.prefill_weight` reads
+`hist_prefill_weight()`, which unset is now 0.0, not 1.0.
 
 **What changed with 1.6.2.** The fork's weight was written against 1.5.4; on this base:
 
@@ -1809,14 +1971,16 @@ split layer and prefill-size batch.
   production) replaces the sweep: at every step it decays and snapshots `_split_hist` and reads
   the step's routes from the difference. The weight is the sweep's only: when the first
   registered split module has spare slots (the mode `_split_swap_tick` follows) nothing is
-  counted apart and every selection counts one, as upstream; `hist_prefill_weight()` still
+  counted apart: with a weight given every selection counts one (upstream's rule up to 1.7.4),
+  unset a prefill-size batch counts nothing (upstream 1.7.6's); `hist_prefill_weight()` still
   returns what the variable says.
 - *The saved expert profile* (`save_expert_stats`, `_expert_stats_load`; the server keeps it off
   and points `EXPERT_STATS_DIR` elsewhere) saves what the sweep ranks by: `_split_hist` with the
   counts kept apart since the last sweep added at the current weight, without folding them in.
   The profile seeds the next load's placement; seeded from the raw counts it would start from
-  the prompts' placement and the first sweeps would swap it back, a checkpoint read per swap. At
-  weight 1, and under promote-on-miss, it is upstream's.
+  the prompts' placement and the first sweeps would swap it back, a checkpoint read per swap. Unset
+  it is upstream 1.7.6's, at weight 1 upstream 1.7.4's; under promote-on-miss with a weight given the
+  prompts' selections count one, as up to 1.7.4, which upstream 1.7.6 never does.
 - *Load and unload.* `cpu_post_load` starts a layer with nothing counted apart; `cpu_unload`
   drops it with the rest of the placement state.
 
@@ -1831,7 +1995,11 @@ written, and f35b51cc (#523) what a seeded layer's sweep reads; the weight is un
   sweep was 64 steps back or more (promote-on-miss never sweeps, so there both fired).
 - *Where it now fires from.* `_split_swap_tick` is called by `cpu_split_submit`, on whichever
   thread issues the pass: the 4096th step can be a prompt chunk's on the prefill thread's lane,
-  or the decode's while a chunk is under way. That is safe for the weight: the save adds the
+  or the decode's while a chunk is under way. (Since 1.7.6, upstream's 973cdb93, only a
+  decode-size pass steps the counters, so it is the decode's; the rows come from the submit as an
+  argument, the fork's, since lane 0 and a lane submit through the first module and its
+  `_split_submit_rows` can be the other thread's by then. A sweep becomes pending only after 128
+  decode-size passes, so a window of prompts alone sweeps less often than on 1.7.4.) That is safe for the weight: the save adds the
   counts kept apart without folding them, so a save in the middle of a window changes nothing
   the next sweep reads (test). Its cost is the profile's own, not measured: a `tolist()` of every
   split layer's histograms (a device sync each) and a JSON file every 4096 steps; from a lane the
@@ -2829,8 +2997,11 @@ check now comes before the choice); with the fused prep off, the ring append and
   `test_the_slot_kernels_take_the_full_plane_kernels_arguments` covers the prep pair too.
 - Still open (since 1.6.9): the eager ring pool update sums a block in token order, the full plane's
   as a tree. `test_the_eager_rows_kernel_has_the_same_arithmetic` is now a strict xfail that says so,
-  and turns red once the two sums agree again. The decode slot has no such difference: its fused prep
-  is the same arithmetic in both forms.
+  and turns red once the two sums agree again. The decode slot with the fused prep (production: NEOX
+  rope, `EXL3_QSA_FUSE_PREP` unset) has no such difference, its fused prep being the same arithmetic in
+  both forms; the slot's unfused ring kernels (`EXL3_QSA_FUSE_PREP=0`, or a rope the fused prep does not
+  take) share the eager one's token-order tail sum (`_qsa_pool_tail_block`), so they have it too
+  (found by the review of the 1.7.6 merge).
 
 **Since 1.7.4: the disk tier no longer moves with the ring.** Upstream's 74d2b9de makes `CPUPageCache`
 lay its slots out from `CacheLayer.get_archive_tensors()`, K/V plus the pooled keys, ring or not: a
@@ -3075,12 +3246,12 @@ a workspace key string, look it up, slice the backing, view it to the shape.
 the same storage, offset, shape, strides and dtype), in the same order; none of the code below calls
 a stream, an event or a synchronize. Only the Python around the calls changes.
 
-- *Workspace cache* (`util/tensor.py`, `GTensorCache.get_bucketed`): the key string `make_key`
-  formats for a (device, backing size, dtype, tag, lane) is kept (`fast_keys`); a later call looks
-  the entry up by it, counts the reference and slices the backing as the plain lookup does. Kept
-  only for a `torch.device` or `str` device, a `torch.dtype` and a `str` tag, where two equal tuples
-  format the same string; anything else, and an entry not yet made, takes the plain path. `get` (the
-  same code) and `drop_all` count every entry made and every emptying in `fast_gen`, under a lock.
+- *Workspace cache* (`util/tensor.py`): up to 1.7.4 the key string `make_key` formatted was kept
+  (`fast_keys`) by a variant of `get` and `get_bucketed`. Since the 1.7.6 merge the keys are
+  upstream's tuples (#792), with the lane appended off lane 0, so there is nothing left to format:
+  the variants are gone, the plain `get` serves both settings, and the decode sites below take
+  upstream's own fixed-capacity `get()` entries, sliced, where they used `get_bucketed`. `get` and
+  `drop_all` still count every entry made and every emptying in `fast_gen`, under a lock.
 - *Lanes* (`util/lane.py`): `current_lane()` and `host_waits()` read the thread-local's own dict
   (`_tls.__dict__.get`) instead of `getattr(_tls, name, default)`, which on a thread that never
   entered a lane raises and catches an AttributeError inside, at every workspace lookup and CPU host
@@ -3279,6 +3450,17 @@ With 1.7.4 every decode row count of a folding site takes the plain `apply_`; th
 the sites that cannot defer (`export_state_layers`, non-fp32 or non-contiguous streams).
 `test_an_entry_made_again_by_another_thread` passes `export_state_layers` so that its site still
 goes through the fast `apply_`.
+
+**Since 1.7.6: what is left of the gain.** The review of the 1.7.6 merge counted it on Flash-Next's
+decode (rank 320, every site's successor on the same card): `_apply_defers` says yes at every site
+but the last of each card, so every mix after the first sees `hc_pending` and takes the plain
+`_mix`, and every deferring `apply_` the plain one, after the fast path's early checks. Of ~193
+GatedResidual calls a pass, the fast path serves ~2 mixes and ~2 applies; upstream's own per-site
+caches (#792, `_ws_cache` / `_xw_cache`) keep the plain path's views now. What still saves host time
+is the routing buffers, the fused tier's `out_bszn` view, the GDN shape record and the lane reads.
+The table above (1.6.3) no longer measures this code: with 1.7.4 the GatedResidual part became
+nearly inert, unmeasured since. Left as it is (the same kernels and arguments either way); a
+measure on the cards, switch on and off, says whether the rest is worth keeping.
 
 ## A routed expert is read once per decode step (a bench and a check, no switch)
 

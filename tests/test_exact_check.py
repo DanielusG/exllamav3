@@ -1399,7 +1399,7 @@ FAKE_CHILD = textwrap.dedent("""
             rec.update(jobs = jobs, order = list(jobs), timeline = line,
                        stats = {"stagger": {"steps": 4}, "side": {"chunks": 2, "beside": 2}}, state = {"thread": "on"})
         elif st["op"] == "generator":
-            rec["switches_state"] = {"stagger_decode": False, "hist_prefill_weight": 1.0} if spec["library"] == "fork" else {}
+            rec["switches_state"] = {"stagger_decode": False, "hist_prefill_weight": None} if spec["library"] == "fork" else {}
         elif st["op"] == "disk_scan":
             rec["scan"] = {"pages": {"aa": {"crc": 7, "crc_disk": 7, "ok": True}}, "states": {}, "bad": []}
         EC.append_jsonl(path, rec)
@@ -1894,7 +1894,24 @@ def test_the_library_still_has_what_the_child_reads():
 
 def test_a_switch_left_on_does_not_pass_for_off():
     assert EC.switch_is_off("stagger_decode", False) and not EC.switch_is_off("stagger_decode", True)
-    assert EC.switch_is_off("hist_prefill_weight", 1.0) and not EC.switch_is_off("hist_prefill_weight", 0.004)
+    # (unset is off; 1 counts the prompts as upstream did up to 1.7.4, no longer the switch off)
+    assert EC.switch_is_off("hist_prefill_weight", None) and not EC.switch_is_off("hist_prefill_weight", 1.0)
+    assert not EC.switch_is_off("hist_prefill_weight", 0.004) and not EC.switch_is_off("hist_prefill_weight", 0.0)
+
+
+@pytest.mark.parametrize("has_set, is_set, w, want", [
+    (True, False, 0.0, None),       # 1.7.6 merge, unset: off
+    (True, True, 1.0, 1.0),         # set to 1: the 1.7.4 rule, a switch on
+    (True, True, 0.004, 0.004),
+    (False, None, 1.0, None),       # a fork up to 1.7.4: its default 1 was upstream's
+    (False, None, 0.004, 0.004),
+])
+def test_the_child_records_the_weight_as_on_or_off(has_set, is_set, w, want):
+    bsm = types.SimpleNamespace(hist_prefill_weight = lambda: w)
+    if has_set:
+        bsm.hist_prefill_weight_set = lambda: is_set
+    assert CH.prefill_weight_state(bsm) == want
+    assert EC.switch_is_off("hist_prefill_weight", CH.prefill_weight_state(bsm)) is (want is None)
     assert EC.switch_is_off("tail_checkpoint_interval", 0) and not EC.switch_is_off("tail_checkpoint_interval", 256)
     assert not EC.switch_is_off("tail_checkpoint_interval", True) and EC.switch_is_off("disk_uncache", None)
     for name in ("mtp_batched_verify", "mtp_batched_update"):
@@ -1920,7 +1937,7 @@ def test_scenario_1_with_every_switch_of_this_branch_off_says_nothing_about_swit
     res = fake_results(plan)
     off = {"stagger_decode": False, "prefill_thread": False, "prefill_pipeline": False, "tail_checkpoint_interval": 0,
            "mtp_batched_verify": False, "mtp_batched_update": False, "draft_window": "fixed",
-           "draft_window_schedule": None, "hist_prefill_weight": 1.0, "qsa_raw_tail": 0, "disk_uncache": False,
+           "draft_window_schedule": None, "hist_prefill_weight": None, "qsa_raw_tail": 0, "disk_uncache": False,
            "mm_content_hash": False, "mm_content_digests": False}
     for rid, rec in res.records["s1-fork"].items():
         if rec.get("op") == "generator":
@@ -2201,7 +2218,7 @@ def test_the_child_over_a_fake_library(tmp_path):
     assert recs["doc"]["jobs"]["r"]["prompt_tokens"] == 600
     # The fork's switches as the generator reads them, the disk tier written and read back
     assert recs["g0"]["switches_state"] == {"stagger_decode": False, "prefill_thread": False, "prefill_pipeline": False,
-                                            "tail_checkpoint_interval": 0, "hist_prefill_weight": 1.0,
+                                            "tail_checkpoint_interval": 0, "hist_prefill_weight": None,
                                             "mtp_batched_verify": False, "mtp_batched_update": False, "draft_window": "fixed",
                                             "draft_window_schedule": None}
     assert recs["g1"]["switches_state"]["stagger_decode"] is True and "disk_cache_dir" in recs["g1"]["kwargs"]
